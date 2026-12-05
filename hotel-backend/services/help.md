@@ -35,9 +35,9 @@ Welcome to BookInn, a hotel room booking web app. Below is how every customer fe
 - **Late or cancelled payments:** If BookInn receives payment confirmation after a booking was already cancelled, or after the 15-minute hold expired and another guest already booked the room, BookInn attempts an automatic refund through Razorpay and records the refund status. Automatic refunds can fail (for example, if the payment gateway call errors), and any booking marked **Refund Failed** needs manual follow-up.
 
 ## 5. Viewing Bookings, Cancellations, and Refunds
-- To view your reservations: open **My Bookings** (`/bookings`) from the top navigation bar (or ask this assistant to show your bookings).
+- To view your reservations: open **My Bookings** (`/bookings`) from the top navigation bar (or ask this assistant to show your active bookings).
   - The **Booked** tab shows active and pending reservations.
-  - The **Cancelled** tab shows cancelled reservations and refund details (Order ID, Payment ID, Refund ID, and refund status).
+  - The **Cancelled** tab shows cancelled reservations and refund details (Order ID, Payment ID, Refund ID, and refund status). The chat assistant only loads your active and pending bookings, not cancelled ones.
 - **Cancellation cut-off rule:** Customers **cannot cancel a paid booking on or after the check-in date** (`Asia/Kolkata`). Unpaid (`pending` / `failed`) bookings can still be cancelled before or on check-in. Admins can cancel any booking if needed.
 - **Cancelling on My Bookings:**
   1. Go to **My Bookings** (`/bookings`) → **Booked** tab.

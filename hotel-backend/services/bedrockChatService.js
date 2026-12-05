@@ -121,7 +121,7 @@ const TOOL_CONFIG = {
       toolSpec: {
         name: "get_my_bookings",
         description:
-          "Fetch the currently logged-in user's own bookings with short reference numbers (1, 2, 3...) and statuses. Never accepts a user ID.",
+          "Fetch the currently logged-in user's active and pending bookings (excluding cancelled bookings) with short reference numbers (1, 2, 3...) and statuses. Never accepts a user ID.",
         inputSchema: {
           json: {
             type: "object",
@@ -204,33 +204,35 @@ STRICT RULES:
 3. Never invent room prices, room counts, availability, or booking statuses — always call a tool first.
 4. You can NEVER create a booking, take payment, cancel a booking, issue a refund, retry a failed refund, issue a custom/partial refund, change profile/passwords, or run any admin action.
    - To book: gather roomType, checkIn, checkOut, guestName, and guestPhone, then call prepare_booking_draft. Tell the user to review the draft card and click Confirm to create the booking and pay via Razorpay.
-   - To cancel: use get_my_bookings or prepare_cancellation_draft. Only pick from short reference numbers (1, 2, 3...) returned by the tools — never invent or pass database IDs. If more than one eligible booking matches, ask the user which numbered booking they want to cancel instead of guessing. Once a single eligible booking is selected, prepare_cancellation_draft produces a Cancellation Draft card where the user must click Confirm Cancellation or Keep Booking. Never claim a booking is cancelled or a refund succeeded in chat.
-5. Keep replies concise, helpful, and in plain language.
+   - To cancel: use get_my_bookings or prepare_cancellation_draft. Neither tool loads cancelled bookings — they only return active/pending bookings (direct users to My Bookings -> Cancelled tab to view cancelled bookings and refund details). Only pick from short reference numbers (1, 2, 3...) returned by the tools — never invent or pass database IDs. If more than one eligible booking matches, ask the user which numbered booking they want to cancel instead of guessing. Once a single eligible booking is selected, prepare_cancellation_draft produces a Cancellation Draft card where the user must click Confirm Cancellation or Keep Booking. Never claim a booking is cancelled or a refund succeeded in chat.
+5. Keep replies concise, helpful, and in plain language. Never wrap replies in XML tags such as <response> or <thinking>.
 
 === BOOKINN HELP GUIDE ===
 ${getHelpText()}`;
 
 const getBookingSortRank = (booking, now = new Date()) => {
-  if (booking.status !== "cancelled" && !isBookingHoldExpired(booking, now)) {
-    return 0; // Active bookings first (confirmed or live unpaid pending holds)
+  if (!isBookingHoldExpired(booking, now)) {
+    return 0; // Live active bookings first (confirmed or non-expired pending holds)
   }
-  if (booking.status !== "cancelled") {
-    return 1; // Expired unpaid pending holds before cancelled bookings
-  }
-  return 2; // Cancelled bookings last
+  return 1; // Expired unpaid pending holds last
 };
 
 const fetchOrderedUserBookings = async (userId, now = new Date()) => {
-  // Fetch without a premature DB .limit(10) so older active bookings are never hidden
-  // behind newer cancelled ones; both get_my_bookings and prepare_cancellation_draft
-  // share this exact ordering and 1..N numbering.
-  const sortedQuery = Booking.find({ userId }).sort({ createdAt: -1, _id: -1 });
+  // Never load cancelled bookings in chat; fetch active/pending bookings newest-first
+  // and share this exact ordering and 1..N numbering across get_my_bookings and
+  // prepare_cancellation_draft.
+  const sortedQuery = Booking.find({ userId, status: { $ne: "cancelled" } }).sort({
+    createdAt: -1,
+    _id: -1,
+  });
   const populatedQuery =
     typeof sortedQuery.populate === "function"
       ? sortedQuery.populate("roomId", "type price capacity")
       : sortedQuery.limit(1000).populate("roomId", "type price capacity");
 
-  const allBookings = (await populatedQuery) || [];
+  const allBookings = ((await populatedQuery) || []).filter(
+    (b) => b && b.status !== "cancelled"
+  );
   const ordered = [...allBookings].sort((a, b) => {
     const rankDiff = getBookingSortRank(a, now) - getBookingSortRank(b, now);
     if (rankDiff !== 0) return rankDiff;
@@ -366,7 +368,14 @@ const executeTool = async ({ toolName, input, userId, now }) => {
       };
     });
 
-    return { bookings: sanitized };
+    return {
+      bookings: sanitized,
+      ...(sanitized.length === 0
+        ? {
+            note: "No active or pending bookings found. Cancelled bookings are not loaded in chat; check My Bookings -> Cancelled tab.",
+          }
+        : {}),
+    };
   }
 
   if (toolName === "prepare_booking_draft") {
@@ -585,10 +594,11 @@ const defaultSendConverse = async (params) => {
   return client.send(new ConverseCommand(params));
 };
 
-const stripThinkingTags = (text) =>
+const stripModelWrapperTags = (text) =>
   String(text || "")
     .replace(/<thinking>[\s\S]*?<\/thinking>/gi, "")
     .replace(/<thinking>[\s\S]*$/gi, "")
+    .replace(/<\/?(?:response|answer)>/gi, "")
     .trim();
 
 const extractTextFromContent = (contentBlocks) => {
@@ -597,7 +607,7 @@ const extractTextFromContent = (contentBlocks) => {
     .filter((b) => typeof b?.text === "string")
     .map((b) => b.text)
     .join("\n");
-  return stripThinkingTags(raw);
+  return stripModelWrapperTags(raw);
 };
 
 const createBedrockChatService = ({ sendConverse = defaultSendConverse } = {}) => {
