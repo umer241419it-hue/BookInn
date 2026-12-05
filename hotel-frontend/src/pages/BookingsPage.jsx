@@ -4,7 +4,7 @@ import { RotateCcw, CreditCard } from 'lucide-react';
 import { getMyBookings, cancelBooking } from '../api/bookings';
 import { createRazorpayOrder, verifyRazorpayPayment } from '../api/payments';
 import { formatPriceINR } from '../utils/formatCurrency';
-import { formatDateTime } from '../utils/formatDate';
+import { formatDateTime, isPaidBookingOnOrAfterCheckIn } from '../utils/formatDate';
 import BookingStatusGroup from '../components/BookingStatusBadge';
 import Logo from '../components/Logo';
 import CopyButton from '../components/CopyButton';
@@ -154,6 +154,12 @@ const BookingsPage = () => {
   const cancelledBookings = bookings.filter((b) => b.status === 'cancelled');
   const activeBookingsList = activeTab === 'refunds' ? cancelledBookings : bookedBookings;
 
+  const isHoldExpired = (booking) => {
+    if (!booking || booking.status !== 'pending' || booking.paymentStatus === 'paid') return false;
+    const createdMs = new Date(booking.createdAt).getTime();
+    return !isNaN(createdMs) && Date.now() - createdMs >= 15 * 60 * 1000;
+  };
+
   return (
     <div className="bookings-page">
       <div className="bookings-page-header">
@@ -276,27 +282,39 @@ const BookingsPage = () => {
                 )}
               </div>
 
-              <div className="booking-card-footer" style={{ display: 'flex', gap: '0.75rem', justifyContent: 'flex-end' }}>
+              <div className="booking-card-footer" style={{ display: 'flex', gap: '0.75rem', justifyContent: 'flex-end', alignItems: 'center' }}>
                 {booking.status !== 'cancelled' && booking.paymentStatus !== 'paid' && (
-                  <button
-                    type="button"
-                    className="btn-submit"
-                    style={{ padding: '0.4rem 0.8rem', fontSize: '0.85rem', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
-                    onClick={() => handlePayNow(booking)}
-                    disabled={payingBookingId === booking._id}
-                  >
-                    <CreditCard size={14} aria-hidden="true" />
-                    {payingBookingId === booking._id ? 'Opening Razorpay...' : 'Pay Now'}
-                  </button>
+                  isHoldExpired(booking) ? (
+                    <span style={{ fontSize: '0.8rem', color: '#dc2626', fontWeight: 600 }}>
+                      15m Hold Expired — Please re-book
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-submit"
+                      style={{ padding: '0.4rem 0.8rem', fontSize: '0.85rem', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
+                      onClick={() => handlePayNow(booking)}
+                      disabled={payingBookingId === booking._id}
+                    >
+                      <CreditCard size={14} aria-hidden="true" />
+                      {payingBookingId === booking._id ? 'Opening Razorpay...' : 'Pay Now'}
+                    </button>
+                  )
                 )}
                 {booking.status !== 'cancelled' && (
-                  <button
-                    type="button"
-                    className="btn-cancel-booking"
-                    onClick={() => handleOpenCancelModal(booking)}
-                  >
-                    Cancel Reservation
-                  </button>
+                  isPaidBookingOnOrAfterCheckIn(booking) ? (
+                    <span style={{ fontSize: '0.8rem', color: '#64748b', fontWeight: 500 }}>
+                      Cancellation closed on/after check-in date
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-cancel-booking"
+                      onClick={() => handleOpenCancelModal(booking)}
+                    >
+                      Cancel Reservation
+                    </button>
+                  )
                 )}
               </div>
             </div>

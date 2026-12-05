@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Calendar, Search, RotateCcw, AlertTriangle } from 'lucide-react';
+import { getTodayISTString } from '../utils/formatDate';
 
 const SearchForm = ({ onSearch, onClear, activeCheckIn = '', activeCheckOut = '' }) => {
   const [checkIn, setCheckIn] = useState(activeCheckIn);
@@ -12,7 +13,7 @@ const SearchForm = ({ onSearch, onClear, activeCheckIn = '', activeCheckOut = ''
     setCheckOut(activeCheckOut);
   }, [activeCheckIn, activeCheckOut]);
 
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = getTodayISTString();
 
   const handleSubmit = (e) => {
     e.preventDefault();

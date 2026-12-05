@@ -47,7 +47,7 @@ jobs:
           rm -rf /tmp/bookinn-lambda-pkg bookinn-backend.zip
           mkdir -p /tmp/bookinn-lambda-pkg
           cp hotel-backend/lambda.js hotel-backend/server.js hotel-backend/package.json hotel-backend/package-lock.json /tmp/bookinn-lambda-pkg/
-          cp -r hotel-backend/config hotel-backend/controllers hotel-backend/middleware hotel-backend/models hotel-backend/routes hotel-backend/utils /tmp/bookinn-lambda-pkg/
+          cp -r hotel-backend/config hotel-backend/controllers hotel-backend/middleware hotel-backend/models hotel-backend/routes hotel-backend/services hotel-backend/utils /tmp/bookinn-lambda-pkg/
           cd /tmp/bookinn-lambda-pkg
           npm ci --omit=dev --silent
           find . -name ".env*" -delete

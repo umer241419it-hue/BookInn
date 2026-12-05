@@ -3,6 +3,7 @@ import { BrowserRouter as Router, Routes, Route } from 'react-router-dom';
 import { AuthProvider } from './context/AuthContext';
 import ProtectedRoute from './components/ProtectedRoute';
 import Navbar from './components/Navbar';
+import ChatWidget from './components/ChatWidget';
 import SearchPage from './pages/SearchPage';
 import AboutPage from './pages/AboutPage';
 import ProfilePage from './pages/ProfilePage';
@@ -56,6 +57,7 @@ function App() {
               />
             </Routes>
           </main>
+          <ChatWidget />
         </div>
       </Router>
     </AuthProvider>

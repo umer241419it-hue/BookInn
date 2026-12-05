@@ -10,6 +10,7 @@ import RoomFormModal from '../components/admin/RoomFormModal';
 import DeleteRoomDialog from '../components/admin/DeleteRoomDialog';
 import { getAllRooms, getAvailableRooms, createRoomType, updateRoomType, deleteRoomType } from '../api/rooms';
 import { useAuth } from '../context/AuthContext';
+import { getTodayISTString, getTomorrowISTString } from '../utils/formatDate';
 
 const SearchPage = () => {
   const [rooms, setRooms] = useState([]);
@@ -94,10 +95,8 @@ const SearchPage = () => {
 
     // Step 1: If stay dates are not set yet, prompt date selection for availability (accessible to unauthenticated visitors)
     if (!searchDates.checkIn || !searchDates.checkOut) {
-      const todayStr = new Date().toISOString().split('T')[0];
-      const tomorrow = new Date();
-      tomorrow.setDate(tomorrow.getDate() + 1);
-      const tomorrowStr = tomorrow.toISOString().split('T')[0];
+      const todayStr = getTodayISTString();
+      const tomorrowStr = getTomorrowISTString();
 
       setDatePromptRoom(room);
       setPromptCheckIn(todayStr);
@@ -125,7 +124,7 @@ const SearchPage = () => {
       return;
     }
 
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = getTodayISTString();
     if (new Date(promptCheckIn) < new Date(todayStr)) {
       setPromptError('Check-In date cannot be in the past.');
       return;
@@ -323,7 +322,7 @@ const SearchPage = () => {
                 <input
                   type="date"
                   id="promptCheckIn"
-                  min={new Date().toISOString().split('T')[0]}
+                  min={getTodayISTString()}
                   value={promptCheckIn}
                   onChange={(e) => setPromptCheckIn(e.target.value)}
                   required
@@ -335,7 +334,7 @@ const SearchPage = () => {
                 <input
                   type="date"
                   id="promptCheckOut"
-                  min={promptCheckIn || new Date().toISOString().split('T')[0]}
+                  min={promptCheckIn || getTodayISTString()}
                   value={promptCheckOut}
                   onChange={(e) => setPromptCheckOut(e.target.value)}
                   required

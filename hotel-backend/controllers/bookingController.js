@@ -1,7 +1,14 @@
 const Razorpay = require("razorpay");
 const Booking = require("../models/Booking");
 const Room = require("../models/Room");
-const { getBookedRoomIds } = require("../utils/availability");
+const {
+  getBookedRoomIds,
+  getPendingHoldCutoff,
+  isPastISTDate,
+  isOnOrAfterISTCheckIn,
+  mapRazorpayRefundStatus,
+  MAX_ACTIVE_UNPAID_HOLDS_PER_USER,
+} = require("../utils/availability");
 
 // Helper to get Razorpay instance
 const getRazorpayInstance = () => {
@@ -13,22 +20,7 @@ const getRazorpayInstance = () => {
   return new Razorpay({ key_id, key_secret });
 };
 
-/**
- * Map Razorpay refund API statuses to Booking Mongoose Schema enum values:
- * Schema enum: ['none', 'pending', 'processing', 'processed', 'failed']
- * - 'processed' -> 'processed'
- * - 'failed' -> 'failed'
- * - 'pending' -> 'pending'
- * - 'created' or anything else -> 'processing'
- */
-const mapRazorpayRefundStatus = (razorpayStatus) => {
-  if (!razorpayStatus) return "processing";
-  const status = razorpayStatus.toString().toLowerCase().trim();
-  if (status === "processed") return "processed";
-  if (status === "failed") return "failed";
-  if (status === "pending") return "pending";
-  return "processing";
-};
+// Helper removed — shared mapRazorpayRefundStatus imported from utils/availability
 
 /**
  * Option B: Immediate Short Background Polling for Refund Status Transition
@@ -256,8 +248,26 @@ const createBooking = async (req, res) => {
       return res.status(400).json({ error: "Invalid checkIn or checkOut date format" });
     }
 
+    if (isPastISTDate(checkIn)) {
+      return res.status(400).json({ error: "Check-in date cannot be in the past" });
+    }
+
     if (checkOutDate <= checkInDate) {
       return res.status(400).json({ error: "checkOut must be after checkIn" });
+    }
+
+    // Prevent one user from blocking rooms with too many unpaid holds
+    const activeUnpaidHolds = await Booking.countDocuments({
+      userId,
+      status: "pending",
+      paymentStatus: { $ne: "paid" },
+      createdAt: { $gte: getPendingHoldCutoff() },
+    });
+
+    if (activeUnpaidHolds >= MAX_ACTIVE_UNPAID_HOLDS_PER_USER) {
+      return res.status(400).json({
+        error: `You already have ${MAX_ACTIVE_UNPAID_HOLDS_PER_USER} active unpaid booking holds. Complete payment or cancel one before booking again.`,
+      });
     }
 
     let targetRoomId = roomId;
@@ -325,6 +335,17 @@ const cancelBooking = async (req, res) => {
 
     if (!isOwner && !isAdmin) {
       return res.status(403).json({ error: "Not authorized to cancel this booking" });
+    }
+
+    if (
+      !isAdmin &&
+      booking.status !== "cancelled" &&
+      booking.paymentStatus === "paid" &&
+      isOnOrAfterISTCheckIn(booking.checkIn)
+    ) {
+      return res.status(400).json({
+        error: "Paid bookings cannot be cancelled on or after the check-in date (Asia/Kolkata).",
+      });
     }
 
     // IDEMPOTENCY CHECK
