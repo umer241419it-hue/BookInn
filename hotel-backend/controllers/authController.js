@@ -11,7 +11,7 @@ const generateToken = (id, role) => {
 // POST /api/auth/signup
 const signup = async (req, res) => {
   try {
-    const { name, email, password, phoneNumber, role } = req.body;
+    const { name, email, password, phoneNumber } = req.body;
 
     if (!name || !email || !password || !phoneNumber) {
       return res.status(400).json({ error: "Please provide name, email, password, and mobile number" });
@@ -27,7 +27,8 @@ const signup = async (req, res) => {
       email,
       password,
       phoneNumber: phoneNumber.trim(),
-      role: role === "admin" ? "admin" : "user",
+      // Always assign standard customer role; never trust client-supplied role on signup
+      role: "user",
     });
 
     const token = generateToken(user._id, user.role);

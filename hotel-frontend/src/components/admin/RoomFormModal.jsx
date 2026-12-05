@@ -14,7 +14,8 @@ const PRESET_IMAGES = [
 
 const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/jpg'];
 const ALLOWED_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp'];
-const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024; // 5MB limit per photo
+const MAX_TOTAL_UPLOAD_BYTES = 4 * 1024 * 1024; // 4MB total limit per upload (AWS Lambda 6MB request cap)
+const MAX_FILES_PER_UPLOAD = 10;
 
 const RoomFormModal = ({ isOpen, onClose, onSubmit, initialData = null }) => {
   const isEditing = Boolean(initialData);
@@ -102,6 +103,15 @@ const RoomFormModal = ({ isOpen, onClose, onSubmit, initialData = null }) => {
     if (files.length === 0) return;
 
     setError('');
+    const existingDeviceFiles = imageItems.filter((item) => item.isFile && item.file);
+    if (existingDeviceFiles.length + files.length > MAX_FILES_PER_UPLOAD) {
+      setError(`You can upload at most ${MAX_FILES_PER_UPLOAD} device images at once.`);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
+
+    const existingTotalBytes = existingDeviceFiles.reduce((sum, item) => sum + item.file.size, 0);
+    let runningTotalBytes = existingTotalBytes;
     const newItems = [];
 
     for (const file of files) {
@@ -115,10 +125,12 @@ const RoomFormModal = ({ isOpen, onClose, onSubmit, initialData = null }) => {
         return;
       }
 
-      // Validate size
-      if (file.size > MAX_FILE_SIZE_BYTES) {
-        const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
-        setError(`"${file.name}" (${sizeMb} MB) exceeds the 5MB maximum file size limit.`);
+      runningTotalBytes += file.size;
+
+      // Validate combined upload size (< 4 MB total for AWS Lambda compatibility)
+      if (runningTotalBytes > MAX_TOTAL_UPLOAD_BYTES) {
+        const totalMb = (runningTotalBytes / (1024 * 1024)).toFixed(2);
+        setError(`Total device upload size (${totalMb} MB) exceeds the 4MB combined limit. Please choose smaller or fewer images.`);
         if (fileInputRef.current) fileInputRef.current.value = '';
         return;
       }
@@ -405,7 +417,7 @@ const RoomFormModal = ({ isOpen, onClose, onSubmit, initialData = null }) => {
             </div>
 
             <p style={{ fontSize: '0.8rem', color: '#64748b', margin: '0 0 0.75rem 0' }}>
-              Select JPG, PNG, or WEBP photos from your computer (max 5MB each). The top-left image acts as the primary cover photo.
+              Select JPG, PNG, or WEBP photos from your computer (max 4MB combined per upload, up to 10 files). The top-left image acts as the primary cover photo.
             </p>
 
             {/* Optional URL Input */}

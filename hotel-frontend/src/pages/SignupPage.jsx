@@ -85,9 +85,13 @@ const SignupPage = () => {
             <label htmlFor="signupPhone">Mobile Number *</label>
             <div style={{ display: 'flex', gap: '0.5rem' }}>
               <select
+                aria-label="Country Code"
                 value={countryCode}
                 onChange={(e) => setCountryCode(e.target.value)}
                 style={{
+                  width: 'auto',
+                  minWidth: '108px',
+                  flexShrink: 0,
                   padding: '0.75rem 0.5rem',
                   borderRadius: '8px',
                   border: '1px solid var(--border-color)',
@@ -107,7 +111,7 @@ const SignupPage = () => {
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
                 required
-                style={{ flex: 1 }}
+                style={{ flex: 1, minWidth: 0, width: 'auto' }}
               />
             </div>
           </div>

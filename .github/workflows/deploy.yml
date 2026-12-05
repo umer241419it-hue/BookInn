@@ -1,0 +1,155 @@
+name: Deploy to AWS
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: write
+  actions: read
+
+jobs:
+  deploy:
+    name: Deploy Production
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://${{ vars.CLOUDFRONT_DOMAIN }}
+
+    steps:
+      - name: Download exact CI frontend artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend-dist
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download exact CI backend Lambda artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: backend-lambda-zip
+          path: backend-pkg
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Update Lambda, publish version, and move 'live' alias
+        id: lambda
+        run: |
+          aws lambda update-function-code \
+            --region "${{ vars.AWS_REGION }}" \
+            --function-name "${{ vars.LAMBDA_FUNCTION_NAME }}" \
+            --zip-file fileb://backend-pkg/bookinn-backend.zip
+
+          aws lambda wait function-updated-v2 \
+            --region "${{ vars.AWS_REGION }}" \
+            --function-name "${{ vars.LAMBDA_FUNCTION_NAME }}"
+
+          NEW_VERSION=$(aws lambda publish-version \
+            --region "${{ vars.AWS_REGION }}" \
+            --function-name "${{ vars.LAMBDA_FUNCTION_NAME }}" \
+            --description "CI commit ${{ github.event.workflow_run.head_sha }}" \
+            --query "Version" \
+            --output text)
+
+          echo "version=${NEW_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Published Lambda version: ${NEW_VERSION}"
+
+          if aws lambda get-alias \
+            --region "${{ vars.AWS_REGION }}" \
+            --function-name "${{ vars.LAMBDA_FUNCTION_NAME }}" \
+            --name live >/dev/null 2>&1; then
+            aws lambda update-alias \
+              --region "${{ vars.AWS_REGION }}" \
+              --function-name "${{ vars.LAMBDA_FUNCTION_NAME }}" \
+              --name live \
+              --function-version "${NEW_VERSION}"
+          else
+            aws lambda create-alias \
+              --region "${{ vars.AWS_REGION }}" \
+              --function-name "${{ vars.LAMBDA_FUNCTION_NAME }}" \
+              --name live \
+              --function-version "${NEW_VERSION}"
+          fi
+
+      - name: Archive matching frontend build as GitHub Release for rollback
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="release-v${{ steps.lambda.outputs.version }}"
+          ARCHIVE="frontend-dist-v${{ steps.lambda.outputs.version }}.tar.gz"
+          tar -czf "${ARCHIVE}" -C frontend-dist .
+          gh release create "${TAG}" "${ARCHIVE}" \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.event.workflow_run.head_sha }}" \
+            --title "BookInn Release v${{ steps.lambda.outputs.version }}" \
+            --notes "Lambda function ${{ vars.LAMBDA_FUNCTION_NAME }} version ${{ steps.lambda.outputs.version }} (commit ${{ github.event.workflow_run.head_sha }})"
+
+      - name: Sync frontend build to S3
+        run: |
+          aws s3 sync frontend-dist "s3://${{ vars.S3_BUCKET }}" \
+            --region "${{ vars.AWS_REGION }}" \
+            --delete \
+            --exclude "index.html" \
+            --cache-control "public,max-age=31536000,immutable"
+
+          aws s3 cp frontend-dist/index.html "s3://${{ vars.S3_BUCKET }}/index.html" \
+            --region "${{ vars.AWS_REGION }}" \
+            --cache-control "no-cache,no-store,must-revalidate"
+
+      - name: Invalidate CloudFront cache
+        run: |
+          INV_ID=$(aws cloudfront create-invalidation \
+            --distribution-id "${{ vars.CLOUDFRONT_DIST_ID }}" \
+            --paths "/*" \
+            --query "Invalidation.Id" \
+            --output text)
+          echo "CloudFront invalidation created: ${INV_ID}"
+          aws cloudfront wait invalidation-completed \
+            --distribution-id "${{ vars.CLOUDFRONT_DIST_ID }}" \
+            --id "${INV_ID}"
+
+      - name: Smoke test live API and CloudFront site
+        run: |
+          set -e
+          API_BASE="${{ vars.VITE_API_URL }}"
+          SITE_URL="https://${{ vars.CLOUDFRONT_DOMAIN }}"
+
+          echo "Checking API: ${API_BASE}/rooms"
+          API_STATUS=$(curl -sS -o /tmp/api_rooms.json -w "%{http_code}" "${API_BASE}/rooms")
+          echo "API HTTP status: ${API_STATUS}"
+          test "${API_STATUS}" = "200"
+          grep -q '^\[' /tmp/api_rooms.json || (echo "Unexpected API response:" && cat /tmp/api_rooms.json && exit 1)
+
+          echo "Checking CORS from ${SITE_URL}"
+          ACAO=$(curl -sS -D - -o /dev/null -H "Origin: ${SITE_URL}" "${API_BASE}/rooms" | grep -i '^access-control-allow-origin:' | tr -d '\r' || true)
+          echo "${ACAO}"
+          echo "${ACAO}" | grep -q "${SITE_URL}" || (echo "CORS header missing CloudFront origin" && exit 1)
+
+          echo "Checking CloudFront root: ${SITE_URL}/"
+          SITE_STATUS=$(curl -sS -o /tmp/site.html -w "%{http_code}" "${SITE_URL}/")
+          echo "Site root HTTP status: ${SITE_STATUS}"
+          test "${SITE_STATUS}" = "200"
+          grep -qi 'BookInn' /tmp/site.html
+
+          echo "Checking SPA fallback: ${SITE_URL}/login"
+          SPA_STATUS=$(curl -sS -o /dev/null -w "%{http_code}" "${SITE_URL}/login")
+          echo "SPA /login HTTP status: ${SPA_STATUS}"
+          test "${SPA_STATUS}" = "200"

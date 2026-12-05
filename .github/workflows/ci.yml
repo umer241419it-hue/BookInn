@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    name: Build & Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install backend dependencies
+        working-directory: hotel-backend
+        run: npm ci
+
+      - name: Run backend tests
+        working-directory: hotel-backend
+        run: npm test
+
+      - name: Install frontend dependencies
+        working-directory: hotel-frontend
+        run: npm ci
+
+      - name: Build frontend
+        working-directory: hotel-frontend
+        env:
+          VITE_API_URL: ${{ vars.VITE_API_URL }}
+          VITE_RAZORPAY_KEY_ID: ${{ vars.VITE_RAZORPAY_KEY_ID }}
+        run: |
+          test -n "$VITE_API_URL" || (echo "Missing GitHub repository variable VITE_API_URL" && exit 1)
+          npm run build
+          test -f dist/index.html
+
+      - name: Package backend for Lambda (no .env or devDependencies)
+        run: |
+          rm -rf /tmp/bookinn-lambda-pkg bookinn-backend.zip
+          mkdir -p /tmp/bookinn-lambda-pkg
+          cp hotel-backend/lambda.js hotel-backend/server.js hotel-backend/package.json hotel-backend/package-lock.json /tmp/bookinn-lambda-pkg/
+          cp -r hotel-backend/config hotel-backend/controllers hotel-backend/middleware hotel-backend/models hotel-backend/routes hotel-backend/utils /tmp/bookinn-lambda-pkg/
+          cd /tmp/bookinn-lambda-pkg
+          npm ci --omit=dev --silent
+          find . -name ".env*" -delete
+          zip -qr "${GITHUB_WORKSPACE}/bookinn-backend.zip" .
+          cd "${GITHUB_WORKSPACE}"
+          rm -rf /tmp/bookinn-lambda-pkg
+          if unzip -l bookinn-backend.zip | grep -Eq '(^|[[:space:]])\.env'; then
+            echo "ERROR: .env file found inside Lambda zip package!"
+            exit 1
+          fi
+          ls -lh bookinn-backend.zip
+
+      - name: Upload frontend build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: hotel-frontend/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload backend Lambda package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-lambda-zip
+          path: bookinn-backend.zip
+          if-no-files-found: error
+          retention-days: 7

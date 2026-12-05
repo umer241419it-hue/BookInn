@@ -7,8 +7,8 @@ const errorHandler = (err, req, res, next) => {
     if (err.code === "LIMIT_FILE_SIZE") {
       return res.status(400).json({
         success: false,
-        error: "File size exceeds the 5MB limit. Please upload smaller images.",
-        message: "File size exceeds the 5MB limit. Please upload smaller images.",
+        error: "File size exceeds the 4MB limit. Please upload smaller images.",
+        message: "File size exceeds the 4MB limit. Please upload smaller images.",
       });
     }
     if (err.code === "LIMIT_FILE_COUNT") {

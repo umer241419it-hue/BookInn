@@ -19,29 +19,37 @@ const getRazorpayInstance = () => {
 // POST /api/payments/create-order (Protected)
 const createOrder = async (req, res) => {
   try {
-    const { bookingId, amount } = req.body;
-    let finalAmountInINR = amount;
-    let booking = null;
+    const { bookingId } = req.body;
 
-    if (bookingId) {
-      booking = await Booking.findById(bookingId).populate("roomId");
-      if (!booking) {
-        return res.status(404).json({ error: "Booking not found" });
-      }
-
-      if (!finalAmountInINR && booking.roomId && booking.roomId.price) {
-        const checkInDate = new Date(booking.checkIn);
-        const checkOutDate = new Date(booking.checkOut);
-        const nights = Math.max(
-          1,
-          Math.ceil((checkOutDate - checkInDate) / (1000 * 60 * 60 * 24))
-        );
-        finalAmountInINR = nights * booking.roomId.price;
-      }
+    if (!bookingId) {
+      return res.status(400).json({ error: "bookingId is required to create a payment order" });
     }
 
+    const booking = await Booking.findById(bookingId).populate("roomId");
+    if (!booking) {
+      return res.status(404).json({ error: "Booking not found" });
+    }
+
+    // Only the booking's owner may create a payment order for it
+    if (!booking.userId || booking.userId.toString() !== req.user.id.toString()) {
+      return res.status(403).json({ error: "Not authorized to pay for this booking" });
+    }
+
+    if (!booking.roomId || !booking.roomId.price) {
+      return res.status(400).json({ error: "Valid booking room details are required to calculate payment amount" });
+    }
+
+    // Always calculate the amount server-side from the booking; ignore any client-supplied amount
+    const checkInDate = new Date(booking.checkIn);
+    const checkOutDate = new Date(booking.checkOut);
+    const nights = Math.max(
+      1,
+      Math.ceil((checkOutDate - checkInDate) / (1000 * 60 * 60 * 24))
+    );
+    const finalAmountInINR = nights * booking.roomId.price;
+
     if (!finalAmountInINR || isNaN(finalAmountInINR) || finalAmountInINR <= 0) {
-      return res.status(400).json({ error: "Valid amount or booking details required to create payment order" });
+      return res.status(400).json({ error: "Valid booking amount could not be determined" });
     }
 
     // Razorpay amount is in paise (1 INR = 100 paise)
@@ -52,18 +60,16 @@ const createOrder = async (req, res) => {
     const options = {
       amount: amountInPaise,
       currency: "INR",
-      receipt: `receipt_${bookingId || Date.now()}`,
+      receipt: `receipt_${bookingId}`,
       notes: {
-        bookingId: bookingId ? bookingId.toString() : "",
+        bookingId: bookingId.toString(),
       },
     };
 
     const order = await razorpay.orders.create(options);
 
-    if (booking) {
-      booking.razorpayOrderId = order.id;
-      await booking.save();
-    }
+    booking.razorpayOrderId = order.id;
+    await booking.save();
 
     res.status(201).json({
       success: true,
@@ -95,6 +101,31 @@ const verifyPayment = async (req, res) => {
       });
     }
 
+    // Find target booking before verifying signature so we enforce ownership and order matching
+    let booking = null;
+    if (bookingId) {
+      booking = await Booking.findById(bookingId).populate("roomId");
+    } else {
+      booking = await Booking.findOne({ razorpayOrderId: razorpay_order_id }).populate("roomId");
+    }
+
+    if (!booking) {
+      return res.status(404).json({ error: "Booking not found" });
+    }
+
+    // Only the booking's owner may verify payment for it
+    if (!booking.userId || booking.userId.toString() !== req.user.id.toString()) {
+      return res.status(403).json({ error: "Not authorized to verify payment for this booking" });
+    }
+
+    // Reject if the submitted Razorpay order ID does not match the booking's stored order ID
+    if (!booking.razorpayOrderId || booking.razorpayOrderId !== razorpay_order_id) {
+      return res.status(400).json({
+        success: false,
+        error: "Razorpay order ID does not match the booking's stored order ID",
+      });
+    }
+
     // Cryptographic HMAC SHA256 verification algorithm as per Razorpay documentation
     const body = `${razorpay_order_id}|${razorpay_payment_id}`;
     const expectedSignature = crypto
@@ -102,35 +133,25 @@ const verifyPayment = async (req, res) => {
       .update(body.toString())
       .digest("hex");
 
-    const isSignatureValid = expectedSignature === razorpay_signature;
-
-    // Find target booking
-    let booking = null;
-    if (bookingId) {
-      booking = await Booking.findById(bookingId).populate("roomId");
-    } else if (razorpay_order_id) {
-      booking = await Booking.findOne({ razorpayOrderId: razorpay_order_id }).populate("roomId");
-    }
+    const isSignatureValid =
+      expectedSignature.length === razorpay_signature.length &&
+      crypto.timingSafeEqual(Buffer.from(expectedSignature), Buffer.from(razorpay_signature));
 
     if (isSignatureValid) {
-      if (booking) {
-        booking.paymentStatus = "paid";
-        booking.status = "confirmed";
-        booking.razorpayOrderId = razorpay_order_id;
-        booking.razorpayPaymentId = razorpay_payment_id;
+      booking.paymentStatus = "paid";
+      booking.status = "confirmed";
+      booking.razorpayOrderId = razorpay_order_id;
+      booking.razorpayPaymentId = razorpay_payment_id;
 
-        // Store captured amountPaid
-        if (booking.roomId && booking.roomId.price) {
-          const checkInDate = new Date(booking.checkIn);
-          const checkOutDate = new Date(booking.checkOut);
-          const nights = Math.max(1, Math.ceil((checkOutDate - checkInDate) / (1000 * 60 * 60 * 24)));
-          booking.amountPaid = nights * booking.roomId.price;
-        } else if (req.body.amount) {
-          booking.amountPaid = req.body.amount;
-        }
-
-        await booking.save();
+      // Calculate and store captured amountPaid from booking details
+      if (booking.roomId && booking.roomId.price) {
+        const checkInDate = new Date(booking.checkIn);
+        const checkOutDate = new Date(booking.checkOut);
+        const nights = Math.max(1, Math.ceil((checkOutDate - checkInDate) / (1000 * 60 * 60 * 24)));
+        booking.amountPaid = nights * booking.roomId.price;
       }
+
+      await booking.save();
 
       return res.status(200).json({
         success: true,
@@ -138,10 +159,8 @@ const verifyPayment = async (req, res) => {
         booking,
       });
     } else {
-      if (booking) {
-        booking.paymentStatus = "failed";
-        await booking.save();
-      }
+      booking.paymentStatus = "failed";
+      await booking.save();
 
       return res.status(400).json({
         success: false,

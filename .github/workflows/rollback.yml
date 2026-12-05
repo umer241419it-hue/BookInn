@@ -1,0 +1,103 @@
+name: Rollback Production
+
+on:
+  workflow_dispatch:
+    inputs:
+      lambda_version:
+        description: "Lambda version number to restore (e.g. 1, 2) — must have matching GitHub Release release-v<N>"
+        required: true
+        type: string
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  rollback:
+    name: Rollback Production
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://${{ vars.CLOUDFRONT_DOMAIN }}
+
+    steps:
+      - name: Validate target Lambda version input
+        run: |
+          echo "${{ inputs.lambda_version }}" | grep -Eq '^[0-9]+$' || (echo "lambda_version must be a positive integer" && exit 1)
+
+      - name: Download matching frontend build from GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="release-v${{ inputs.lambda_version }}"
+          ARCHIVE="frontend-dist-v${{ inputs.lambda_version }}.tar.gz"
+          gh release download "${TAG}" \
+            --repo "${{ github.repository }}" \
+            --pattern "${ARCHIVE}" \
+            --dir .
+          mkdir -p frontend-dist
+          tar -xzf "${ARCHIVE}" -C frontend-dist
+          test -f frontend-dist/index.html
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Verify target Lambda version exists and move 'live' alias
+        run: |
+          aws lambda get-function \
+            --region "${{ vars.AWS_REGION }}" \
+            --function-name "${{ vars.LAMBDA_FUNCTION_NAME }}" \
+            --qualifier "${{ inputs.lambda_version }}" >/dev/null
+
+          aws lambda update-alias \
+            --region "${{ vars.AWS_REGION }}" \
+            --function-name "${{ vars.LAMBDA_FUNCTION_NAME }}" \
+            --name live \
+            --function-version "${{ inputs.lambda_version }}"
+
+      - name: Restore matching frontend build to S3
+        run: |
+          aws s3 sync frontend-dist "s3://${{ vars.S3_BUCKET }}" \
+            --region "${{ vars.AWS_REGION }}" \
+            --delete \
+            --exclude "index.html" \
+            --cache-control "public,max-age=31536000,immutable"
+
+          aws s3 cp frontend-dist/index.html "s3://${{ vars.S3_BUCKET }}/index.html" \
+            --region "${{ vars.AWS_REGION }}" \
+            --cache-control "no-cache,no-store,must-revalidate"
+
+      - name: Invalidate CloudFront cache
+        run: |
+          INV_ID=$(aws cloudfront create-invalidation \
+            --distribution-id "${{ vars.CLOUDFRONT_DIST_ID }}" \
+            --paths "/*" \
+            --query "Invalidation.Id" \
+            --output text)
+          echo "CloudFront invalidation created: ${INV_ID}"
+          aws cloudfront wait invalidation-completed \
+            --distribution-id "${{ vars.CLOUDFRONT_DIST_ID }}" \
+            --id "${INV_ID}"
+
+      - name: Smoke test restored API and CloudFront site
+        run: |
+          set -e
+          API_BASE="${{ vars.VITE_API_URL }}"
+          SITE_URL="https://${{ vars.CLOUDFRONT_DOMAIN }}"
+
+          API_STATUS=$(curl -sS -o /tmp/api_rooms.json -w "%{http_code}" "${API_BASE}/rooms")
+          echo "API HTTP status: ${API_STATUS}"
+          test "${API_STATUS}" = "200"
+          grep -q '^\[' /tmp/api_rooms.json
+
+          SITE_STATUS=$(curl -sS -o /tmp/site.html -w "%{http_code}" "${SITE_URL}/")
+          echo "Site root HTTP status: ${SITE_STATUS}"
+          test "${SITE_STATUS}" = "200"
+          grep -qi 'BookInn' /tmp/site.html
