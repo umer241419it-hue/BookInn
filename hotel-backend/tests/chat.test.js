@@ -7,9 +7,37 @@ process.env.JWT_SECRET = process.env.JWT_SECRET || "test_jwt_secret_for_unit_tes
 process.env.BEDROCK_MODEL_ID = "apac.amazon.nova-lite-v1:0";
 process.env.CHAT_USER_DAILY_LIMIT = "10";
 process.env.CHAT_GLOBAL_DAILY_LIMIT = "50";
+process.env.RAZORPAY_KEY_ID = "rzp_test_chat_cancel_mock";
+process.env.RAZORPAY_KEY_SECRET = "test_razorpay_secret_chat_cancel";
+
+let mockChatCancelRefundImpl = async () => ({
+  id: "rfnd_chat_cancel_1",
+  status: "processed",
+  amount: 500000,
+});
+
+const razorpayModulePath = require.resolve("razorpay");
+if (!require.cache[razorpayModulePath]) {
+  require.cache[razorpayModulePath] = {
+    id: razorpayModulePath,
+    filename: razorpayModulePath,
+    loaded: true,
+    exports: function MockRazorpay() {
+      return {
+        orders: {
+          create: async (opts) => ({ id: "order_mock", amount: opts.amount, currency: "INR" }),
+        },
+        payments: {
+          refund: (paymentId, opts) => mockChatCancelRefundImpl(paymentId, opts),
+        },
+      };
+    },
+  };
+}
 
 const Room = require("../models/Room");
 const Booking = require("../models/Booking");
+const bookingRoutes = require("../routes/bookingRoutes");
 const { ChatUsage, consumeChatQuota } = require("../models/ChatUsage");
 const { protect } = require("../middleware/auth");
 const { createChatController } = require("../controllers/chatController");
@@ -464,5 +492,351 @@ test("Bedrock chatbot security, tools, drafts, and rate limits", async (t) => {
 
     assert.equal(result.reply, "You can cancel from My Bookings before check-in.");
     assert.equal(result.reply.includes("<thinking>"), false);
+  });
+});
+
+test("Chat booking cancellation drafts, cut-offs, ownership, and duplicate cancel protection", async (t) => {
+  await t.test("prepare_cancellation_draft never cancels without Confirm and strips bookingId from model context", async (st) => {
+    let findByIdCalled = false;
+    let findByIdAndUpdateCalled = false;
+    let deleteOneCalled = false;
+    let refundCalled = false;
+
+    st.mock.method(Booking, "findById", async () => {
+      findByIdCalled = true;
+      return null;
+    });
+    st.mock.method(Booking, "findByIdAndUpdate", async () => {
+      findByIdAndUpdateCalled = true;
+      return null;
+    });
+    st.mock.method(Booking, "deleteOne", async () => {
+      deleteOneCalled = true;
+      return {};
+    });
+    mockChatCancelRefundImpl = async () => {
+      refundCalled = true;
+      return { id: "rfnd_should_not_run", status: "processed" };
+    };
+
+    const futureIn = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000);
+    const futureOut = new Date(Date.now() + 12 * 24 * 60 * 60 * 1000);
+
+    const userBooking = {
+      _id: "bkg_cancel_1",
+      userId: "user_cancel_1",
+      roomId: { type: "Deluxe", price: 3500, capacity: 2 },
+      guestName: "Test Guest",
+      checkIn: futureIn,
+      checkOut: futureOut,
+      status: "confirmed",
+      paymentStatus: "paid",
+      amountPaid: 7000,
+    };
+
+    let queriedFilter = null;
+    st.mock.method(Booking, "find", (filter) => {
+      queriedFilter = filter;
+      return {
+        sort: () => ({
+          limit: () => ({
+            populate: async () => [userBooking],
+          }),
+        }),
+      };
+    });
+
+    let toolResultSentToBedrock = null;
+    let callCount = 0;
+
+    const controller = createChatController({
+      chatService: createBedrockChatService({
+        sendConverse: async (params) => {
+          callCount += 1;
+          if (callCount === 1) {
+            return {
+              stopReason: "tool_use",
+              output: {
+                message: {
+                  role: "assistant",
+                  content: [
+                    {
+                      toolUse: {
+                        toolUseId: "tu_cancel_1",
+                        name: "prepare_cancellation_draft",
+                        input: {},
+                      },
+                    },
+                  ],
+                },
+              },
+            };
+          }
+          const lastUserTurn = params.messages[params.messages.length - 1];
+          toolResultSentToBedrock = lastUserTurn.content[0].toolResult.content[0].json;
+          return {
+            stopReason: "end_turn",
+            output: {
+              message: {
+                role: "assistant",
+                content: [{ text: "Please review the cancellation details and click Confirm Cancellation." }],
+              },
+            },
+          };
+        },
+      }),
+      quotaFn: async () => ({ allowed: true, userRemaining: 9, globalRemaining: 49 }),
+    });
+
+    const srv = await startChatServer(controller);
+    try {
+      const res = await fetch(`${srv.baseUrl}/api/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...makeAuthHeader("user_cancel_1") },
+        body: JSON.stringify({ message: "Cancel my Deluxe booking" }),
+      });
+      const body = await res.json();
+
+      assert.equal(res.status, 200);
+      assert.deepEqual(queriedFilter, { userId: "user_cancel_1" });
+      assert.equal(findByIdCalled, false);
+      assert.equal(findByIdAndUpdateCalled, false);
+      assert.equal(deleteOneCalled, false);
+      assert.equal(refundCalled, false);
+      assert.equal(body.cancellationDraft.bookingId, "bkg_cancel_1");
+      assert.equal(body.cancellationDraft.bookingRef, 1);
+      assert.equal(body.cancellationDraft.amountPaidINR, 7000);
+      assert.equal(body.cancellationDraft.expectedRefundINR, 7000);
+      // Verify bookingId was stripped before sending toolResult back to Bedrock
+      assert.equal(toolResultSentToBedrock.draft.bookingId, undefined);
+      assert.equal(toolResultSentToBedrock.draft.bookingRef, 1);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  await t.test("ambiguous cancellation request asks for clarification, then bookingRef picks one", async (st) => {
+    const bookings = [
+      {
+        _id: "bkg_a1",
+        userId: "user_ambig",
+        roomId: { type: "Deluxe", price: 3000, capacity: 2 },
+        guestName: "Alice",
+        checkIn: new Date("2026-12-20T00:00:00.000Z"),
+        checkOut: new Date("2026-12-22T00:00:00.000Z"),
+        status: "confirmed",
+        paymentStatus: "paid",
+        amountPaid: 6000,
+      },
+      {
+        _id: "bkg_a2",
+        userId: "user_ambig",
+        roomId: { type: "Suite", price: 5000, capacity: 3 },
+        guestName: "Alice",
+        checkIn: new Date("2026-12-25T00:00:00.000Z"),
+        checkOut: new Date("2026-12-26T00:00:00.000Z"),
+        status: "pending",
+        paymentStatus: "pending",
+        amountPaid: 0,
+      },
+    ];
+
+    st.mock.method(Booking, "find", () => ({
+      sort: () => ({
+        limit: () => ({
+          populate: async () => bookings,
+        }),
+      }),
+    }));
+
+    const now = new Date("2026-12-10T06:00:00.000Z");
+
+    const ambigResult = await executeTool({
+      toolName: "prepare_cancellation_draft",
+      input: {},
+      userId: "user_ambig",
+      now,
+    });
+
+    assert.equal(ambigResult.needsClarification, true);
+    assert.equal(ambigResult.matchingBookings.length, 2);
+    assert.equal(ambigResult.matchingBookings[0].bookingRef, 1);
+    assert.equal(ambigResult.matchingBookings[1].bookingRef, 2);
+    assert.equal(ambigResult.draftReady, undefined);
+
+    const selectedResult = await executeTool({
+      toolName: "prepare_cancellation_draft",
+      input: { bookingRef: 2 },
+      userId: "user_ambig",
+      now,
+    });
+
+    assert.equal(selectedResult.draftReady, true);
+    assert.equal(selectedResult.draft.bookingId, "bkg_a2");
+    assert.equal(selectedResult.draft.bookingRef, 2);
+    assert.equal(selectedResult.draft.amountPaidINR, 0);
+    assert.equal(selectedResult.draft.expectedRefundINR, 0);
+  });
+
+  await t.test("prepare_cancellation_draft blocks raw bookingId from model and scopes strictly to JWT userId", async (st) => {
+    let findCalled = false;
+    st.mock.method(Booking, "find", (filter) => {
+      findCalled = true;
+      assert.deepEqual(filter, { userId: "user_owner_only" });
+      return {
+        sort: () => ({
+          limit: () => ({
+            populate: async () => [],
+          }),
+        }),
+      };
+    });
+
+    const rawIdAttempt = await executeTool({
+      toolName: "prepare_cancellation_draft",
+      input: { bookingId: "674c00000000000000009999" },
+      userId: "user_owner_only",
+      now: new Date("2026-12-10T06:00:00.000Z"),
+    });
+    assert.match(rawIdAttempt.error, /Do not pass a database booking ID/i);
+    assert.equal(findCalled, false);
+
+    const invalidRefAttempt = await executeTool({
+      toolName: "prepare_cancellation_draft",
+      input: { bookingRef: 1 },
+      userId: "user_owner_only",
+      now: new Date("2026-12-10T06:00:00.000Z"),
+    });
+    assert.match(invalidRefAttempt.error, /no bookings/i);
+    assert.equal(findCalled, true);
+  });
+
+  await t.test("prepare_cancellation_draft enforces check-in date cut-off for paid bookings (Asia/Kolkata)", async (st) => {
+    const todayCheckInBooking = {
+      _id: "bkg_cutoff_1",
+      userId: "user_cutoff",
+      roomId: { type: "Standard", price: 2000, capacity: 2 },
+      guestName: "Sam",
+      checkIn: new Date("2026-12-10T00:00:00.000Z"),
+      checkOut: new Date("2026-12-12T00:00:00.000Z"),
+      status: "confirmed",
+      paymentStatus: "paid",
+      amountPaid: 4000,
+    };
+
+    st.mock.method(Booking, "find", () => ({
+      sort: () => ({
+        limit: () => ({
+          populate: async () => [todayCheckInBooking],
+        }),
+      }),
+    }));
+
+    const onCheckInMorningIST = new Date("2026-12-10T02:30:00.000Z"); // 08:00 AM IST on 2026-12-10
+
+    const noRefRes = await executeTool({
+      toolName: "prepare_cancellation_draft",
+      input: {},
+      userId: "user_cutoff",
+      now: onCheckInMorningIST,
+    });
+    assert.match(noRefRes.error, /on or after the check-in date/i);
+
+    const byRefRes = await executeTool({
+      toolName: "prepare_cancellation_draft",
+      input: { bookingRef: 1 },
+      userId: "user_cutoff",
+      now: onCheckInMorningIST,
+    });
+    assert.match(byRefRes.error, /cannot be cancelled on or after the check-in date/i);
+  });
+
+  await t.test("DELETE /api/bookings/:id prevents others from cancelling and handles double-click idempotently", async (st) => {
+    let refundCalls = 0;
+    mockChatCancelRefundImpl = async () => {
+      refundCalls += 1;
+      return { id: "rfnd_once_only", status: "processed", amount: 500000 };
+    };
+
+    const futureIn = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    const futureOut = new Date(Date.now() + 9 * 24 * 60 * 60 * 1000);
+    const bookingDoc = {
+      _id: "bkg_idemp_1",
+      userId: { toString: () => "owner_user_1" },
+      guestName: "Owner Guest",
+      checkIn: futureIn,
+      checkOut: futureOut,
+      status: "confirmed",
+      paymentStatus: "paid",
+      razorpayPaymentId: "pay_mock_123",
+      amountPaid: 5000,
+      razorpayRefundId: null,
+      refundStatus: "none",
+      refundAmount: 0,
+      refundError: null,
+      refundUpdatedAt: null,
+      save: async function saveMock() {
+        return this;
+      },
+    };
+
+    const makeFindByIdQuery = (doc) => {
+      const q = {
+        populate: () => q,
+        then: (resolve, reject) => Promise.resolve(doc).then(resolve, reject),
+      };
+      return q;
+    };
+
+    st.mock.method(Booking, "findById", (id) =>
+      makeFindByIdQuery(id === "bkg_idemp_1" ? bookingDoc : null)
+    );
+
+    const app = express();
+    app.use(express.json());
+    app.use("/api/bookings", bookingRoutes);
+
+    const srv = await new Promise((resolve) => {
+      const server = app.listen(0, "127.0.0.1", () => {
+        const { port } = server.address();
+        resolve({
+          baseUrl: `http://127.0.0.1:${port}`,
+          close: () => new Promise((done) => server.close(done)),
+        });
+      });
+    });
+
+    try {
+      // Another user must be blocked with 403
+      const otherRes = await fetch(`${srv.baseUrl}/api/bookings/bkg_idemp_1`, {
+        method: "DELETE",
+        headers: makeAuthHeader("other_user_999"),
+      });
+      assert.equal(otherRes.status, 403);
+      assert.equal(refundCalls, 0);
+
+      // First click cancels and issues Razorpay refund
+      const firstRes = await fetch(`${srv.baseUrl}/api/bookings/bkg_idemp_1`, {
+        method: "DELETE",
+        headers: makeAuthHeader("owner_user_1"),
+      });
+      const firstBody = await firstRes.json();
+      assert.equal(firstRes.status, 200);
+      assert.equal(firstBody.booking.status, "cancelled");
+      assert.equal(firstBody.booking.refundStatus, "processed");
+      assert.equal(refundCalls, 1);
+
+      // Second click (duplicate/double-click) returns 200 without calling refund again
+      const secondRes = await fetch(`${srv.baseUrl}/api/bookings/bkg_idemp_1`, {
+        method: "DELETE",
+        headers: makeAuthHeader("owner_user_1"),
+      });
+      const secondBody = await secondRes.json();
+      assert.equal(secondRes.status, 200);
+      assert.equal(secondBody.alreadyRefunded, true);
+      assert.equal(refundCalls, 1);
+    } finally {
+      await srv.close();
+    }
   });
 });

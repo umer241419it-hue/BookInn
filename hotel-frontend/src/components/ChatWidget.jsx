@@ -11,10 +11,11 @@ import {
   Calendar,
   User,
   Phone,
+  Ban,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { sendChatMessage } from '../api/chat';
-import { createBooking } from '../api/bookings';
+import { createBooking, cancelBooking } from '../api/bookings';
 import { createRazorpayOrder, verifyRazorpayPayment } from '../api/payments';
 import { formatPriceINR } from '../utils/formatCurrency';
 
@@ -34,6 +35,7 @@ const ChatWidget = () => {
   const [error, setError] = useState('');
   const [usageInfo, setUsageInfo] = useState(null);
   const [confirmingId, setConfirmingId] = useState(null);
+  const [cancellingId, setCancellingId] = useState(null);
 
   const messagesEndRef = useRef(null);
 
@@ -100,6 +102,9 @@ const ChatWidget = () => {
       appendAssistantMessage(data.reply, {
         bookingDraft: data.bookingDraft || null,
         draftStatus: data.bookingDraft ? 'pending' : null,
+        cancellationDraft: data.cancellationDraft || null,
+        cancelDraftStatus: data.cancellationDraft ? 'pending' : null,
+        cancelDraftClicked: false,
       });
     } catch (err) {
       const errMsg =
@@ -116,6 +121,91 @@ const ChatWidget = () => {
       prev.map((m) => (m.id === msgId ? { ...m, draftStatus: 'cancelled' } : m))
     );
     appendAssistantMessage('Booking draft cancelled. Nothing was booked or charged.');
+  };
+
+  const handleKeepBooking = (msgId) => {
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === msgId ? { ...m, cancelDraftStatus: 'kept', cancelDraftClicked: true } : m
+      )
+    );
+    appendAssistantMessage('Keeping your booking. Nothing was cancelled.');
+  };
+
+  const handleConfirmCancellation = async (msgId, draft) => {
+    if (!draft?.bookingId || cancellingId) return;
+    setError('');
+    setCancellingId(msgId);
+
+    // Disable button permanently after one click
+    setMessages((prev) =>
+      prev.map((m) => (m.id === msgId ? { ...m, cancelDraftClicked: true } : m))
+    );
+
+    try {
+      const res = await cancelBooking(draft.bookingId);
+      const updatedBooking = res.booking || {};
+      const refundStatus = (updatedBooking.refundStatus || 'none').toLowerCase();
+      const refundAmount =
+        updatedBooking.refundAmount !== undefined
+          ? updatedBooking.refundAmount
+          : draft.expectedRefundINR;
+      const refundId = updatedBooking.razorpayRefundId;
+
+      if (res.refundError || refundStatus === 'failed') {
+        const failReason = res.refundError || 'Razorpay refund call failed';
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === msgId ? { ...m, cancelDraftStatus: 'refund_failed' } : m
+          )
+        );
+        appendAssistantMessage(
+          `Booking cancelled, but automatic refund failed (${failReason}). Refund status is recorded as "failed" and requires manual follow-up.`
+        );
+      } else if (refundStatus === 'processed') {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === msgId ? { ...m, cancelDraftStatus: 'refund_processed' } : m
+          )
+        );
+        appendAssistantMessage(
+          `Booking cancelled and refund of ${formatPriceINR(refundAmount)} was processed${
+            refundId ? ` (Refund ID: ${refundId})` : ''
+          }.`
+        );
+      } else if (refundStatus === 'pending' || refundStatus === 'processing') {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === msgId ? { ...m, cancelDraftStatus: `refund_${refundStatus}` } : m
+          )
+        );
+        appendAssistantMessage(
+          `Booking cancelled. A refund of ${formatPriceINR(
+            refundAmount
+          )} has been initiated with status "${refundStatus}" (not yet completed — check My Bookings → Cancelled tab for updates).`
+        );
+      } else {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === msgId ? { ...m, cancelDraftStatus: 'cancelled_unpaid' } : m
+          )
+        );
+        appendAssistantMessage(
+          'Unpaid booking cancelled and the room has been released. No payment was charged, so no refund is needed.'
+        );
+      }
+    } catch (err) {
+      const errMsg =
+        err.response?.data?.error || err.message || 'Could not cancel this booking.';
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgId ? { ...m, cancelDraftStatus: 'failed' } : m
+        )
+      );
+      setError(errMsg);
+    } finally {
+      setCancellingId(null);
+    }
   };
 
   const handleConfirmDraft = async (msgId, draft) => {
@@ -518,6 +608,153 @@ const ChatWidget = () => {
                         {msg.draftStatus === 'created_unpaid' && (
                           <div style={{ marginTop: '0.55rem', color: '#b45309', fontWeight: 600 }}>
                             Held for 15 minutes (Payment Pending on My Bookings)
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Explicit Cancellation Draft Confirmation Card */}
+                    {msg.cancellationDraft && (
+                      <div
+                        style={{
+                          marginTop: '0.5rem',
+                          width: '92%',
+                          background: '#ffffff',
+                          border: '1px solid #fecaca',
+                          borderRadius: '10px',
+                          padding: '0.8rem',
+                          boxShadow: '0 2px 8px rgba(220, 38, 38, 0.08)',
+                          fontSize: '0.83rem',
+                          color: '#334155',
+                        }}
+                      >
+                        <div
+                          style={{
+                            fontWeight: 700,
+                            color: '#991b1b',
+                            marginBottom: '0.45rem',
+                          }}
+                        >
+                          Cancellation Draft (Not Cancelled Yet)
+                        </div>
+
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+                          <div>
+                            <strong>Room Type:</strong> {msg.cancellationDraft.roomType} (
+                            {msg.cancellationDraft.nights}{' '}
+                            {msg.cancellationDraft.nights === 1 ? 'night' : 'nights'})
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+                            <Calendar size={13} />
+                            <span>
+                              {msg.cancellationDraft.checkIn} → {msg.cancellationDraft.checkOut}
+                            </span>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+                            <User size={13} />
+                            <span>{msg.cancellationDraft.guestName}</span>
+                          </div>
+                          <div>
+                            <strong>Amount Paid:</strong>{' '}
+                            {formatPriceINR(msg.cancellationDraft.amountPaidINR || 0)}
+                          </div>
+                          <div>
+                            <strong>Expected Refund:</strong>{' '}
+                            {formatPriceINR(msg.cancellationDraft.expectedRefundINR || 0)}
+                          </div>
+                        </div>
+
+                        {msg.cancelDraftStatus === 'pending' && (
+                          <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.65rem' }}>
+                            <button
+                              type="button"
+                              onClick={() => handleConfirmCancellation(msg.id, msg.cancellationDraft)}
+                              disabled={cancellingId === msg.id || msg.cancelDraftClicked}
+                              style={{
+                                flex: 1,
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                gap: '0.35rem',
+                                padding: '0.45rem 0.7rem',
+                                borderRadius: '6px',
+                                border: 'none',
+                                background: '#dc2626',
+                                color: '#ffffff',
+                                fontWeight: 600,
+                                fontSize: '0.82rem',
+                                cursor:
+                                  cancellingId === msg.id || msg.cancelDraftClicked
+                                    ? 'not-allowed'
+                                    : 'pointer',
+                                opacity:
+                                  cancellingId === msg.id || msg.cancelDraftClicked ? 0.6 : 1,
+                              }}
+                            >
+                              {cancellingId === msg.id ? (
+                                <>
+                                  <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                                  <span>Cancelling...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Ban size={14} />
+                                  <span>Confirm Cancellation</span>
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleKeepBooking(msg.id)}
+                              disabled={cancellingId === msg.id || msg.cancelDraftClicked}
+                              style={{
+                                padding: '0.45rem 0.7rem',
+                                borderRadius: '6px',
+                                border: '1px solid #cbd5e1',
+                                background: '#ffffff',
+                                color: '#475569',
+                                fontWeight: 600,
+                                fontSize: '0.82rem',
+                                cursor:
+                                  cancellingId === msg.id || msg.cancelDraftClicked
+                                    ? 'not-allowed'
+                                    : 'pointer',
+                              }}
+                            >
+                              Keep Booking
+                            </button>
+                          </div>
+                        )}
+
+                        {msg.cancelDraftStatus === 'kept' && (
+                          <div style={{ marginTop: '0.55rem', color: '#475569', fontWeight: 600 }}>
+                            Booking Kept
+                          </div>
+                        )}
+                        {msg.cancelDraftStatus === 'cancelled_unpaid' && (
+                          <div style={{ marginTop: '0.55rem', color: '#15803d', fontWeight: 600 }}>
+                            Cancelled (No Charge Made)
+                          </div>
+                        )}
+                        {msg.cancelDraftStatus === 'refund_processed' && (
+                          <div style={{ marginTop: '0.55rem', color: '#15803d', fontWeight: 600 }}>
+                            Cancelled (Refund Processed)
+                          </div>
+                        )}
+                        {(msg.cancelDraftStatus === 'refund_pending' ||
+                          msg.cancelDraftStatus === 'refund_processing') && (
+                          <div style={{ marginTop: '0.55rem', color: '#b45309', fontWeight: 600 }}>
+                            Cancelled ({msg.cancelDraftStatus.replace('_', ' ').toUpperCase()})
+                          </div>
+                        )}
+                        {msg.cancelDraftStatus === 'refund_failed' && (
+                          <div style={{ marginTop: '0.55rem', color: '#dc2626', fontWeight: 600 }}>
+                            Cancelled (Refund Failed — Manual Follow-Up Required)
+                          </div>
+                        )}
+                        {msg.cancelDraftStatus === 'failed' && (
+                          <div style={{ marginTop: '0.55rem', color: '#dc2626', fontWeight: 600 }}>
+                            Cancellation Rejected
                           </div>
                         )}
                       </div>

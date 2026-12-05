@@ -35,15 +35,19 @@ Welcome to BookInn, a hotel room booking web app. Below is how every customer fe
 - **Late or cancelled payments:** If BookInn receives payment confirmation after a booking was already cancelled, or after the 15-minute hold expired and another guest already booked the room, BookInn attempts an automatic refund through Razorpay and records the refund status. Automatic refunds can fail (for example, if the payment gateway call errors), and any booking marked **Refund Failed** needs manual follow-up.
 
 ## 5. Viewing Bookings, Cancellations, and Refunds
-- **You cannot cancel a booking or process a refund through chat.**
-- To view your reservations: open **My Bookings** (`/bookings`) from the top navigation bar.
+- To view your reservations: open **My Bookings** (`/bookings`) from the top navigation bar (or ask this assistant to show your bookings).
   - The **Booked** tab shows active and pending reservations.
   - The **Cancelled** tab shows cancelled reservations and refund details (Order ID, Payment ID, Refund ID, and refund status).
 - **Cancellation cut-off rule:** Customers **cannot cancel a paid booking on or after the check-in date** (`Asia/Kolkata`). Unpaid (`pending` / `failed`) bookings can still be cancelled before or on check-in. Admins can cancel any booking if needed.
-- To cancel an eligible reservation:
+- **Cancelling on My Bookings:**
   1. Go to **My Bookings** (`/bookings`) → **Booked** tab.
   2. Click **Cancel Reservation** on the booking you want to cancel.
   3. Review the details in the confirmation popup and click **Confirm Cancellation**.
+- **Cancelling through this chat assistant:**
+  - Ask the assistant to cancel one of your eligible bookings. If more than one booking matches, the assistant will list your bookings by number (`1`, `2`, `3`, ...) and ask which one you mean.
+  - Once a single booking is selected, the assistant shows a **Cancellation Draft** card with the room type, dates, guest name, amount paid, and expected refund, along with **Confirm Cancellation** and **Keep Booking** buttons.
+  - Nothing is cancelled or refunded until you click **Confirm Cancellation**. The assistant itself never cancels bookings or processes refunds.
+  - Custom/partial refunds and refund retries are not supported.
 - **What happens when you cancel:**
   - **Unpaid (`pending` / `failed`) bookings:** Cancelled immediately with no charge, and the room is released right away.
   - **Paid bookings (before check-in date):** Cancelled and an automatic full Razorpay refund is attempted to your original payment method. Refund status tracks as `Refund Pending`, `Refund Processing`, `Refund Processed`, or `Refund Failed`. A **Refund Failed** status requires manual follow-up.
@@ -54,5 +58,6 @@ Welcome to BookInn, a hotel room booking web app. Below is how every customer fe
 - **Password & Security:** To change your password, enter your **Current Password**, **New Password** (minimum 6 characters), and **Confirm New Password**, then click **Change Password**.
 
 ## 7. What This Chat Assistant Cannot Do
-- This assistant cannot cancel bookings, issue refunds, edit your profile, change passwords, or perform any admin actions (such as adding, editing, or deleting rooms, uploading photos, or viewing other users' bookings).
-- If you ask something not covered in this guide or by the room search / booking tools, the assistant will tell you it does not know.
+- This assistant cannot cancel bookings or issue refunds on its own — it can only prepare a Cancellation Draft card for your explicit **Confirm Cancellation** click.
+- This assistant cannot issue custom/partial refunds, retry failed refunds, edit your profile, change passwords, or perform any admin actions (such as adding, editing, or deleting rooms, uploading photos, or viewing other users' bookings).
+- If you ask something not covered in this guide or by the room search / booking / cancellation draft tools, the assistant will tell you it does not have that information.
