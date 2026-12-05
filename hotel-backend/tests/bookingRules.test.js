@@ -549,4 +549,83 @@ test("Booking rules: past dates, 15m hold, max 2 unpaid holds, and auto-refund",
     assert.equal(res.status, 200);
     assert.equal(unpaidTodayBooking.status, "cancelled");
   });
+
+  for (const guardCase of [
+    {
+      label: "already has razorpayRefundId",
+      razorpayRefundId: "rfnd_existing_123",
+      refundStatus: "failed",
+    },
+    {
+      label: "refundStatus is pending",
+      razorpayRefundId: undefined,
+      refundStatus: "pending",
+    },
+    {
+      label: "refundStatus is processing",
+      razorpayRefundId: undefined,
+      refundStatus: "processing",
+    },
+    {
+      label: "refundStatus is processed",
+      razorpayRefundId: undefined,
+      refundStatus: "processed",
+    },
+  ]) {
+    await t.test(`verifyPayment never double-refunds or changes refundStatus when cancelled booking ${guardCase.label}`, async (st) => {
+      let refundCalled = false;
+      let saved = false;
+      mockRefundImpl = async () => {
+        refundCalled = true;
+        return { id: "rfnd_duplicate_should_not_happen", status: "processed" };
+      };
+
+      const booking = {
+        _id: "booking_guard_case",
+        userId: "user_1",
+        status: "cancelled",
+        paymentStatus: "paid",
+        razorpayOrderId: "order_guard_1",
+        razorpayRefundId: guardCase.razorpayRefundId,
+        refundStatus: guardCase.refundStatus,
+        checkIn: new Date("2026-12-10T00:00:00.000Z"),
+        checkOut: new Date("2026-12-11T00:00:00.000Z"),
+        roomId: { _id: "room_1", price: 3000 },
+        save: async () => {
+          saved = true;
+        },
+      };
+
+      st.mock.method(Booking, "findById", () => ({
+        populate: async () => booking,
+      }));
+
+      const paymentId = "pay_guard_1";
+      const signature = crypto
+        .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+        .update(`${booking.razorpayOrderId}|${paymentId}`)
+        .digest("hex");
+
+      const res = await fetch(`${srv.baseUrl}/api/payments/verify`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...makeAuthHeader("user_1"),
+        },
+        body: JSON.stringify({
+          bookingId: "booking_guard_case",
+          razorpay_order_id: booking.razorpayOrderId,
+          razorpay_payment_id: paymentId,
+          razorpay_signature: signature,
+        }),
+      });
+
+      const body = await res.json();
+      assert.equal(res.status, 409);
+      assert.equal(refundCalled, false, "razorpay.payments.refund must not be called");
+      assert.equal(saved, false, "booking must not be modified");
+      assert.equal(booking.refundStatus, guardCase.refundStatus);
+      assert.equal(body.refundStatus, guardCase.refundStatus);
+    });
+  }
 });

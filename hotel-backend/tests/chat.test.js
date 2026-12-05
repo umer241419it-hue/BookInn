@@ -399,4 +399,70 @@ test("Bedrock chatbot security, tools, drafts, and rate limits", async (t) => {
       await srv2.close();
     }
   });
+
+  await t.test("retry after an error strips trailing user turn so Bedrock messages strictly alternate", async () => {
+    let sentMessages = null;
+    const service = createBedrockChatService({
+      sendConverse: async (params) => {
+        sentMessages = params.messages;
+        return {
+          stopReason: "end_turn",
+          output: {
+            message: {
+              role: "assistant",
+              content: [{ text: "Sure, I can help you search rooms." }],
+            },
+          },
+        };
+      },
+    });
+
+    // Simulate a failed previous turn where the browser history ended with a user message
+    const retryHistory = [
+      { role: "user", content: "Hi" },
+      { role: "assistant", content: "Hello! How can I help?" },
+      { role: "user", content: "Show rooms" }, // failed before assistant replied
+    ];
+
+    const result = await service.runChatTurn({
+      userId: "user_retry_1",
+      message: "Show rooms",
+      history: retryHistory,
+    });
+
+    assert.equal(result.reply, "Sure, I can help you search rooms.");
+    assert.deepEqual(
+      sentMessages.map((m) => m.role),
+      ["user", "assistant", "user"]
+    );
+    assert.equal(sentMessages[0].content[0].text, "Hi");
+    assert.equal(sentMessages[1].content[0].text, "Hello! How can I help?");
+    assert.equal(sentMessages[2].content[0].text, "Show rooms");
+  });
+
+  await t.test("strips <thinking>...</thinking> reasoning tags from Bedrock replies", async () => {
+    const service = createBedrockChatService({
+      sendConverse: async () => ({
+        stopReason: "end_turn",
+        output: {
+          message: {
+            role: "assistant",
+            content: [
+              {
+                text: "<thinking>Check policy in help.md before answering.</thinking>\nYou can cancel from My Bookings before check-in.",
+              },
+            ],
+          },
+        },
+      }),
+    });
+
+    const result = await service.runChatTurn({
+      userId: "user_think_1",
+      message: "How do I cancel?",
+    });
+
+    assert.equal(result.reply, "You can cancel from My Bookings before check-in.");
+    assert.equal(result.reply.includes("<thinking>"), false);
+  });
 });

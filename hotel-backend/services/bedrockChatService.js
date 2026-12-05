@@ -47,6 +47,8 @@ const isValidYYYYMMDD = (val) => {
  * Sanitizes client-supplied chat history.
  * Untrusted browser input may ONLY contain plain text for "user" or "assistant" turns;
  * toolUse / toolResult / system / non-string payloads are stripped.
+ * Guarantees strict user/assistant alternation and never ends with a "user" turn
+ * so appending the new user message always forms a valid Bedrock Converse sequence.
  */
 const sanitizeHistory = (rawHistory) => {
   if (!Array.isArray(rawHistory)) return [];
@@ -68,7 +70,15 @@ const sanitizeHistory = (rawHistory) => {
     cleaned.push({ role, content: text });
   }
 
-  return cleaned.slice(-MAX_HISTORY_MESSAGES);
+  const sliced = cleaned.slice(-MAX_HISTORY_MESSAGES);
+  while (sliced.length > 0 && sliced[0].role !== "user") {
+    sliced.shift();
+  }
+  while (sliced.length > 0 && sliced[sliced.length - 1].role === "user") {
+    sliced.pop();
+  }
+
+  return sliced;
 };
 
 const TOOL_CONFIG = {
@@ -383,13 +393,19 @@ const defaultSendConverse = async (params) => {
   return client.send(new ConverseCommand(params));
 };
 
+const stripThinkingTags = (text) =>
+  String(text || "")
+    .replace(/<thinking>[\s\S]*?<\/thinking>/gi, "")
+    .replace(/<thinking>[\s\S]*$/gi, "")
+    .trim();
+
 const extractTextFromContent = (contentBlocks) => {
   if (!Array.isArray(contentBlocks)) return "";
-  return contentBlocks
+  const raw = contentBlocks
     .filter((b) => typeof b?.text === "string")
     .map((b) => b.text)
-    .join("\n")
-    .trim();
+    .join("\n");
+  return stripThinkingTags(raw);
 };
 
 const createBedrockChatService = ({ sendConverse = defaultSendConverse } = {}) => {

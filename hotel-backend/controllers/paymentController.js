@@ -258,14 +258,19 @@ const verifyPayment = async (req, res) => {
 
     // Never keep money if booking was already cancelled
     if (booking.status === "cancelled") {
-      // Avoid double-refunding if already refunded for this booking
-      if (booking.razorpayRefundId && booking.refundStatus === "processed") {
+      // Never double-refund or alter refundStatus if a refund was already recorded/initiated
+      if (
+        booking.razorpayRefundId ||
+        ["pending", "processing", "processed"].includes(booking.refundStatus)
+      ) {
         return res.status(409).json({
           success: false,
           refunded: true,
           refundStatus: booking.refundStatus,
-          razorpayRefundId: booking.razorpayRefundId,
-          error: `This booking was already cancelled and refunded (Refund ID: ${booking.razorpayRefundId}).`,
+          razorpayRefundId: booking.razorpayRefundId || null,
+          error: booking.razorpayRefundId
+            ? `This booking was already cancelled and a refund is already recorded (Refund ID: ${booking.razorpayRefundId}, Status: ${booking.refundStatus}).`
+            : `This booking was already cancelled and its refund status is ${booking.refundStatus}.`,
           booking,
         });
       }
