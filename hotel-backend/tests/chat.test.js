@@ -252,7 +252,10 @@ test("Bedrock chatbot security, tools, drafts, and rate limits", async (t) => {
       message: "Show my bookings",
     });
 
-    assert.deepEqual(queriedFilter, { userId: "jwt_user_99" });
+    assert.deepEqual(queriedFilter, {
+      userId: "jwt_user_99",
+      status: { $ne: "cancelled" },
+    });
     const serialized = JSON.stringify(toolResultSeenByModel);
     assert.equal(serialized.includes("order_SECRET_123"), false);
     assert.equal(serialized.includes("pay_SECRET_456"), false);
@@ -493,6 +496,34 @@ test("Bedrock chatbot security, tools, drafts, and rate limits", async (t) => {
     assert.equal(result.reply, "You can cancel from My Bookings before check-in.");
     assert.equal(result.reply.includes("<thinking>"), false);
   });
+
+  await t.test("strips <response>...</response> wrapper tags while keeping inner reply text", async () => {
+    const service = createBedrockChatService({
+      sendConverse: async () => ({
+        stopReason: "end_turn",
+        output: {
+          message: {
+            role: "assistant",
+            content: [
+              {
+                text: "<thinking>User has no active bookings.</thinking>\n<response>You do not have any active bookings right now.</response>",
+              },
+            ],
+          },
+        },
+      }),
+    });
+
+    const result = await service.runChatTurn({
+      userId: "user_resp_tag_1",
+      message: "List my bookings",
+    });
+
+    assert.equal(result.reply, "You do not have any active bookings right now.");
+    assert.equal(result.reply.includes("<response>"), false);
+    assert.equal(result.reply.includes("</response>"), false);
+    assert.equal(result.reply.includes("<thinking>"), false);
+  });
 });
 
 test("Chat booking cancellation drafts, cut-offs, ownership, and duplicate cancel protection", async (t) => {
@@ -598,7 +629,10 @@ test("Chat booking cancellation drafts, cut-offs, ownership, and duplicate cance
       const body = await res.json();
 
       assert.equal(res.status, 200);
-      assert.deepEqual(queriedFilter, { userId: "user_cancel_1" });
+      assert.deepEqual(queriedFilter, {
+        userId: "user_cancel_1",
+        status: { $ne: "cancelled" },
+      });
       assert.equal(findByIdCalled, false);
       assert.equal(findByIdAndUpdateCalled, false);
       assert.equal(deleteOneCalled, false);
@@ -682,7 +716,10 @@ test("Chat booking cancellation drafts, cut-offs, ownership, and duplicate cance
     let findCalled = false;
     st.mock.method(Booking, "find", (filter) => {
       findCalled = true;
-      assert.deepEqual(filter, { userId: "user_owner_only" });
+      assert.deepEqual(filter, {
+        userId: "user_owner_only",
+        status: { $ne: "cancelled" },
+      });
       return {
         sort: () => ({
           limit: () => ({
@@ -840,7 +877,7 @@ test("Chat booking cancellation drafts, cut-offs, ownership, and duplicate cance
     }
   });
 
-  await t.test("get_my_bookings and prepare_cancellation_draft list active bookings first beyond 10 cancelled ones with matching numbering", async (st) => {
+  await t.test("get_my_bookings and prepare_cancellation_draft exclude cancelled bookings completely and keep matching numbering", async (st) => {
     const newerCancelled = Array.from({ length: 12 }, (_, idx) => ({
       _id: `bkg_old_c_${idx + 1}`,
       userId: "user_many_cancelled",
@@ -880,9 +917,13 @@ test("Chat booking cancellation drafts, cut-offs, ownership, and duplicate cance
       createdAt: new Date("2026-11-20T10:00:00.000Z"),
     };
 
-    // Simulate Mongoose Query where sort().populate() works directly without .limit(10)
+    // Even if a mock ignores status filter and returns cancelled bookings alongside active ones,
+    // cancelled bookings must never be loaded into chat output.
     st.mock.method(Booking, "find", (filter) => {
-      assert.deepEqual(filter, { userId: "user_many_cancelled" });
+      assert.deepEqual(filter, {
+        userId: "user_many_cancelled",
+        status: { $ne: "cancelled" },
+      });
       return {
         sort: () => ({
           populate: async () => [...newerCancelled, olderActive1, olderActive2],
@@ -899,14 +940,14 @@ test("Chat booking cancellation drafts, cut-offs, ownership, and duplicate cance
       now,
     });
 
-    assert.equal(myBookingsRes.bookings.length, 10);
+    assert.equal(myBookingsRes.bookings.length, 2);
+    assert.equal(myBookingsRes.bookings.some((b) => b.status === "cancelled"), false);
     assert.equal(myBookingsRes.bookings[0].bookingRef, 1);
     assert.equal(myBookingsRes.bookings[0].roomType, "Deluxe");
     assert.equal(myBookingsRes.bookings[0].status, "confirmed");
     assert.equal(myBookingsRes.bookings[1].bookingRef, 2);
     assert.equal(myBookingsRes.bookings[1].roomType, "Executive Suite");
     assert.equal(myBookingsRes.bookings[1].status, "pending");
-    assert.equal(myBookingsRes.bookings[2].status, "cancelled");
 
     const clarifyRes = await executeTool({
       toolName: "prepare_cancellation_draft",
