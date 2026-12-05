@@ -1,6 +1,6 @@
 const Room = require("../models/Room");
 const Booking = require("../models/Booking");
-const { getBookedRoomIds } = require("../utils/availability");
+const { getBookedRoomIds, getActiveBlockingFilter } = require("../utils/availability");
 const { getGridFSBucket } = require("../config/gridfs");
 const { ObjectId } = require("mongoose").mongo;
 const crypto = require("crypto");
@@ -155,10 +155,10 @@ const getRoomStats = async (req, res) => {
   try {
     const totalRooms = await Room.countDocuments();
 
-    // Distinct rooms with active/future confirmed or pending bookings
+    // Distinct rooms with active/future confirmed or non-expired pending bookings
     const now = new Date();
     const bookedRoomIdsRaw = await Booking.distinct("roomId", {
-      status: { $in: ["confirmed", "pending"] },
+      ...getActiveBlockingFilter(now),
       checkOut: { $gte: now },
     });
 

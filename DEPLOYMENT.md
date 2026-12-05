@@ -14,6 +14,7 @@ flowchart LR
     FURL --> LAMBDA["AWS Lambda\n(bookinn-api, Node.js 22)"]
     LAMBDA -->|"Mongoose + GridFS"| ATLAS["MongoDB Atlas (Free M0)"]
     LAMBDA -->|"Test Mode"| RZP["Razorpay API"]
+    LAMBDA -->|"Converse API (Nova Lite)"| BEDROCK["Amazon Bedrock (ap-south-1)"]
 ```
 
 ### Live AWS Resources (`ap-south-1`)
@@ -34,6 +35,13 @@ Configured on **AWS Lambda → `bookinn-api` → Configuration → Environment v
 - `RAZORPAY_KEY_ID`
 - `RAZORPAY_KEY_SECRET`
 - `CLIENT_URL=https://d3vr3g3neb5vsa.cloudfront.net` *(comma-separated if multiple origins are needed)*
+- `BEDROCK_MODEL_ID=apac.amazon.nova-lite-v1:0`
+- `BEDROCK_REGION=ap-south-1`
+- `CHAT_USER_DAILY_LIMIT=10`
+- `CHAT_GLOBAL_DAILY_LIMIT=50`
+
+### Lambda IAM Permissions for Bedrock (`bookinn-lambda-role`)
+`bookinn-lambda-role` has an inline policy allowing `bedrock:InvokeModel` strictly on `arn:aws:bedrock:ap-south-1:982614288546:inference-profile/apac.amazon.nova-lite-v1:0` and its 6 underlying APAC `amazon.nova-lite-v1:0` foundation model ARNs (`ap-south-1`, `ap-southeast-1`, `ap-southeast-2`, `ap-northeast-1`, `ap-northeast-2`, `ap-northeast-3`). No IAM access keys are stored.
 
 ---
 
@@ -114,10 +122,17 @@ Three workflows live under [`.github/workflows/`](.github/workflows/):
 - **`CORS` blocked in browser:** Verify Lambda's `CLIENT_URL` matches `https://d3vr3g3neb5vsa.cloudfront.net` (no trailing slash) and Function URL CORS remains **OFF** in AWS Console.
 - **Image upload fails with `400` or `413`:** Total combined upload size must be under **4 MB** (AWS Lambda request payload limit is 6 MB).
 - **MongoDB connection timeout in Lambda:** Check MongoDB Atlas **Network Access** includes `0.0.0.0/0` (`Active`).
+- **Chatbot shows "temporarily unavailable":** Verify `BEDROCK_MODEL_ID=apac.amazon.nova-lite-v1:0` and `BEDROCK_REGION=ap-south-1` are set on `bookinn-api`, and `bookinn-lambda-role` allows `bedrock:InvokeModel` on the inference profile and underlying APAC models.
 
 ---
 
-## 6. How to Shut Everything Down to Avoid Charges
+## 6. Known Limitations
+- **No Razorpay webhook yet:** Payment verification currently relies on the browser calling `POST /api/payments/verify` after Razorpay Checkout completes, so a captured payment can be missed if the browser closes or loses connectivity before calling `verifyPayment`.
+- **Chat daily limits & hold rules:** Unpaid pending bookings expire after 15 minutes (max 2 unpaid holds per user). Chat usage is capped in MongoDB via `CHAT_USER_DAILY_LIMIT` (default `10`) and `CHAT_GLOBAL_DAILY_LIMIT` (default `50`) per day (`Asia/Kolkata`).
+
+---
+
+## 7. How to Shut Everything Down to Avoid Charges
 
 If you ever want to tear down **only** BookInn's AWS resources (without touching any other projects in your AWS account):
 
@@ -139,6 +154,7 @@ aws lambda delete-function --region ap-south-1 --function-name bookinn-api
 aws iam delete-role-policy --role-name bookinn-github-actions-deploy --policy-name BookInnGitHubActionsDeployPolicy
 aws iam delete-role --role-name bookinn-github-actions-deploy
 aws iam detach-role-policy --role-name bookinn-lambda-role --policy-arn arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+aws iam delete-role-policy --role-name bookinn-lambda-role --policy-name BookInnBedrockNovaLitePolicy
 aws iam delete-role --role-name bookinn-lambda-role
 aws logs delete-log-group --region ap-south-1 --log-group-name /aws/lambda/bookinn-api
 ```

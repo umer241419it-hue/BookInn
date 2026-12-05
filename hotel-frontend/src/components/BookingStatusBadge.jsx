@@ -16,6 +16,9 @@ export const RefundStatusBadge = ({ status }) => {
   if (refundStatus === 'processed') {
     return <span className="booking-status-badge badge-refund-processed">Refund Processed</span>;
   }
+  if (refundStatus === 'pending') {
+    return <span className="booking-status-badge badge-refund-processing">Refund Pending</span>;
+  }
   if (refundStatus === 'processing') {
     return <span className="booking-status-badge badge-refund-processing">Refund Processing</span>;
   }
