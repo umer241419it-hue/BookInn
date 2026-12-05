@@ -348,6 +348,34 @@ const cancelBooking = async (req, res) => {
       });
     }
 
+    // If booking is already cancelled, return its current state and never call Razorpay again
+    if (booking.status === "cancelled") {
+      const updatedBooking = await Booking.findById(booking._id)
+        .populate("roomId")
+        .populate("userId", "name email role");
+
+      const alreadyRefunded =
+        booking.refundStatus === "processed" || Boolean(booking.razorpayRefundId);
+
+      if (booking.refundStatus === "failed") {
+        return res.status(200).json({
+          message: "This booking is already cancelled, and the previous automatic refund failed. Manual follow-up is required.",
+          alreadyCancelled: true,
+          refundError: "Previous automatic refund failed. Manual follow-up required.",
+          booking: updatedBooking,
+        });
+      }
+
+      return res.status(200).json({
+        message: alreadyRefunded
+          ? "This booking has already been refunded."
+          : "This booking is already cancelled.",
+        alreadyCancelled: true,
+        ...(alreadyRefunded ? { alreadyRefunded: true } : {}),
+        booking: updatedBooking,
+      });
+    }
+
     // IDEMPOTENCY CHECK
     if (booking.refundStatus === "processed" || (booking.razorpayRefundId && booking.status === "cancelled")) {
       console.log("[Refund Idempotency Hit]", {

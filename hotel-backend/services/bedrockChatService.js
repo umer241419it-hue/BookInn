@@ -21,6 +21,7 @@ const MAX_MESSAGE_LENGTH = 500;
 const MAX_HISTORY_MESSAGES = 8;
 const MAX_OUTPUT_TOKENS = 512;
 const MAX_TOOL_ROUNDS = 3;
+const MAX_CHAT_BOOKINGS = 10;
 
 const HELP_PATH = path.join(__dirname, "help.md");
 let cachedHelpText = null;
@@ -209,6 +210,42 @@ STRICT RULES:
 === BOOKINN HELP GUIDE ===
 ${getHelpText()}`;
 
+const getBookingSortRank = (booking, now = new Date()) => {
+  if (booking.status !== "cancelled" && !isBookingHoldExpired(booking, now)) {
+    return 0; // Active bookings first (confirmed or live unpaid pending holds)
+  }
+  if (booking.status !== "cancelled") {
+    return 1; // Expired unpaid pending holds before cancelled bookings
+  }
+  return 2; // Cancelled bookings last
+};
+
+const fetchOrderedUserBookings = async (userId, now = new Date()) => {
+  // Fetch without a premature DB .limit(10) so older active bookings are never hidden
+  // behind newer cancelled ones; both get_my_bookings and prepare_cancellation_draft
+  // share this exact ordering and 1..N numbering.
+  const sortedQuery = Booking.find({ userId }).sort({ createdAt: -1, _id: -1 });
+  const populatedQuery =
+    typeof sortedQuery.populate === "function"
+      ? sortedQuery.populate("roomId", "type price capacity")
+      : sortedQuery.limit(1000).populate("roomId", "type price capacity");
+
+  const allBookings = (await populatedQuery) || [];
+  const ordered = [...allBookings].sort((a, b) => {
+    const rankDiff = getBookingSortRank(a, now) - getBookingSortRank(b, now);
+    if (rankDiff !== 0) return rankDiff;
+
+    const timeA = a.createdAt ? new Date(a.createdAt).getTime() : NaN;
+    const timeB = b.createdAt ? new Date(b.createdAt).getTime() : NaN;
+    if (Number.isFinite(timeA) && Number.isFinite(timeB) && timeB !== timeA) {
+      return timeB - timeA;
+    }
+    return 0;
+  });
+
+  return ordered.slice(0, MAX_CHAT_BOOKINGS);
+};
+
 const executeTool = async ({ toolName, input, userId, now }) => {
   const safeInput = input && typeof input === "object" ? input : {};
 
@@ -298,10 +335,7 @@ const executeTool = async ({ toolName, input, userId, now }) => {
 
   if (toolName === "get_my_bookings") {
     // Always scope strictly by the authenticated user's JWT userId
-    const bookings = await Booking.find({ userId })
-      .sort({ createdAt: -1, _id: -1 })
-      .limit(10)
-      .populate("roomId", "type price capacity");
+    const bookings = await fetchOrderedUserBookings(userId, now);
 
     const sanitized = bookings.map((b, index) => {
       const checkInStr = getCheckInISTDate(b.checkIn);
@@ -427,10 +461,7 @@ const executeTool = async ({ toolName, input, userId, now }) => {
     }
 
     // Read-only query strictly scoped to the logged-in user's JWT userId
-    const userBookings = await Booking.find({ userId })
-      .sort({ createdAt: -1, _id: -1 })
-      .limit(10)
-      .populate("roomId", "type price capacity");
+    const userBookings = await fetchOrderedUserBookings(userId, now);
 
     const summarizeBooking = (b, ref) => {
       const checkInStr = getCheckInISTDate(b.checkIn);

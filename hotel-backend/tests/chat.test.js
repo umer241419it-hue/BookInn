@@ -839,4 +839,173 @@ test("Chat booking cancellation drafts, cut-offs, ownership, and duplicate cance
       await srv.close();
     }
   });
+
+  await t.test("get_my_bookings and prepare_cancellation_draft list active bookings first beyond 10 cancelled ones with matching numbering", async (st) => {
+    const newerCancelled = Array.from({ length: 12 }, (_, idx) => ({
+      _id: `bkg_old_c_${idx + 1}`,
+      userId: "user_many_cancelled",
+      roomId: { type: "Standard", price: 2000, capacity: 2 },
+      guestName: "Repeat Guest",
+      checkIn: new Date("2026-12-20T00:00:00.000Z"),
+      checkOut: new Date("2026-12-21T00:00:00.000Z"),
+      status: "cancelled",
+      paymentStatus: "pending",
+      refundStatus: "none",
+      createdAt: new Date(Date.UTC(2026, 11, 5, 12 - idx, 0, 0)),
+    }));
+
+    const olderActive1 = {
+      _id: "bkg_active_older_1",
+      userId: "user_many_cancelled",
+      roomId: { type: "Deluxe", price: 3500, capacity: 2 },
+      guestName: "Repeat Guest",
+      checkIn: new Date("2026-12-24T00:00:00.000Z"),
+      checkOut: new Date("2026-12-26T00:00:00.000Z"),
+      status: "confirmed",
+      paymentStatus: "paid",
+      amountPaid: 7000,
+      createdAt: new Date("2026-11-25T10:00:00.000Z"),
+    };
+
+    const olderActive2 = {
+      _id: "bkg_active_older_2",
+      userId: "user_many_cancelled",
+      roomId: { type: "Executive Suite", price: 6000, capacity: 3 },
+      guestName: "Repeat Guest",
+      checkIn: new Date("2026-12-28T00:00:00.000Z"),
+      checkOut: new Date("2026-12-29T00:00:00.000Z"),
+      status: "pending",
+      paymentStatus: "pending",
+      amountPaid: 0,
+      createdAt: new Date("2026-11-20T10:00:00.000Z"),
+    };
+
+    // Simulate Mongoose Query where sort().populate() works directly without .limit(10)
+    st.mock.method(Booking, "find", (filter) => {
+      assert.deepEqual(filter, { userId: "user_many_cancelled" });
+      return {
+        sort: () => ({
+          populate: async () => [...newerCancelled, olderActive1, olderActive2],
+        }),
+      };
+    });
+
+    const now = new Date("2026-11-20T10:05:00.000Z");
+
+    const myBookingsRes = await executeTool({
+      toolName: "get_my_bookings",
+      input: {},
+      userId: "user_many_cancelled",
+      now,
+    });
+
+    assert.equal(myBookingsRes.bookings.length, 10);
+    assert.equal(myBookingsRes.bookings[0].bookingRef, 1);
+    assert.equal(myBookingsRes.bookings[0].roomType, "Deluxe");
+    assert.equal(myBookingsRes.bookings[0].status, "confirmed");
+    assert.equal(myBookingsRes.bookings[1].bookingRef, 2);
+    assert.equal(myBookingsRes.bookings[1].roomType, "Executive Suite");
+    assert.equal(myBookingsRes.bookings[1].status, "pending");
+    assert.equal(myBookingsRes.bookings[2].status, "cancelled");
+
+    const clarifyRes = await executeTool({
+      toolName: "prepare_cancellation_draft",
+      input: {},
+      userId: "user_many_cancelled",
+      now,
+    });
+
+    assert.equal(clarifyRes.needsClarification, true);
+    assert.deepEqual(
+      clarifyRes.matchingBookings.map((m) => ({ ref: m.bookingRef, roomType: m.roomType })),
+      [
+        { ref: 1, roomType: "Deluxe" },
+        { ref: 2, roomType: "Executive Suite" },
+      ]
+    );
+
+    const draftRes = await executeTool({
+      toolName: "prepare_cancellation_draft",
+      input: { bookingRef: 2 },
+      userId: "user_many_cancelled",
+      now,
+    });
+
+    assert.equal(draftRes.draftReady, true);
+    assert.equal(draftRes.draft.bookingId, "bkg_active_older_2");
+    assert.equal(draftRes.draft.bookingRef, 2);
+    assert.equal(draftRes.draft.roomType, "Executive Suite");
+  });
+
+  await t.test("DELETE /api/bookings/:id returns current state and never calls Razorpay when already cancelled even if refund failed", async (st) => {
+    let refundCalls = 0;
+    let saveCalls = 0;
+    mockChatCancelRefundImpl = async () => {
+      refundCalls += 1;
+      return { id: "rfnd_should_never_happen", status: "processed", amount: 400000 };
+    };
+
+    const failedRefundBooking = {
+      _id: "bkg_already_cancelled_failed",
+      userId: { toString: () => "owner_failed_1" },
+      guestName: "Failed Refund Guest",
+      checkIn: new Date(Date.now() + 5 * 24 * 60 * 60 * 1000),
+      checkOut: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      status: "cancelled",
+      paymentStatus: "paid",
+      razorpayPaymentId: "pay_prev_123",
+      amountPaid: 4000,
+      razorpayRefundId: null,
+      refundStatus: "failed",
+      refundAmount: 4000,
+      save: async function saveSpy() {
+        saveCalls += 1;
+        return this;
+      },
+    };
+
+    const makeFindByIdQuery = (doc) => {
+      const q = {
+        populate: () => q,
+        then: (resolve, reject) => Promise.resolve(doc).then(resolve, reject),
+      };
+      return q;
+    };
+
+    st.mock.method(Booking, "findById", (id) =>
+      makeFindByIdQuery(id === "bkg_already_cancelled_failed" ? failedRefundBooking : null)
+    );
+
+    const app = express();
+    app.use(express.json());
+    app.use("/api/bookings", bookingRoutes);
+
+    const srv = await new Promise((resolve) => {
+      const server = app.listen(0, "127.0.0.1", () => {
+        const { port } = server.address();
+        resolve({
+          baseUrl: `http://127.0.0.1:${port}`,
+          close: () => new Promise((done) => server.close(done)),
+        });
+      });
+    });
+
+    try {
+      const res = await fetch(`${srv.baseUrl}/api/bookings/bkg_already_cancelled_failed`, {
+        method: "DELETE",
+        headers: makeAuthHeader("owner_failed_1"),
+      });
+      const body = await res.json();
+
+      assert.equal(res.status, 200);
+      assert.equal(refundCalls, 0);
+      assert.equal(saveCalls, 0);
+      assert.equal(body.alreadyCancelled, true);
+      assert.equal(body.booking.status, "cancelled");
+      assert.equal(body.booking.refundStatus, "failed");
+      assert.match(body.refundError, /failed/i);
+    } finally {
+      await srv.close();
+    }
+  });
 });
