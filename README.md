@@ -1,10 +1,18 @@
 # BookInn — Hotel Management System
 
-BookInn is a full-stack MERN (MongoDB, Express, React, Node.js) hotel management application featuring room browsing, reservations, JWT authentication, and Razorpay payment processing.
+BookInn is a full-stack MERN (MongoDB, Express, React, Node.js) hotel management application featuring room browsing, reservations, JWT authentication, GridFS image storage, and Razorpay payment processing.
 
 ---
 
-## 🚀 Automated Deployment on Fresh AWS EC2
+## ☁️ Production Deployment (AWS Serverless + GitHub Actions CI/CD)
+
+BookInn is deployed on AWS (`ap-south-1`) with **S3 + CloudFront (OAC)** for the React frontend, **AWS Lambda (Node.js 22) + Function URL (`live` alias)** for the Express API, **MongoDB Atlas** (with GridFS images), and automated **GitHub Actions CI/CD** using OIDC and manual `production` approvals.
+
+- See **[`DEPLOYMENT.md`](DEPLOYMENT.md)** for full architecture details, deployment steps, rollback instructions, CloudWatch/Actions log reading, and teardown commands.
+
+---
+
+## 🚀 Legacy Automated Deployment on Fresh AWS EC2
 
 This repository includes a fully automated, idempotent production deployment script ([`deploy.sh`](deploy.sh)) tailored for a fresh **Ubuntu 22.04 LTS** EC2 instance.
 
@@ -190,7 +198,6 @@ If you have exported JSON seed data:
 
 ```bash
 # JSON array format (e.g., [ {...}, {...} ])
-mongoimport --db bookinn --collection users --file BookInn-Migration/bookinn.users.json --jsonArray --mode=upsert
 mongoimport --db bookinn --collection rooms --file BookInn-Migration/bookinn.rooms.json --jsonArray --mode=upsert
 mongoimport --db bookinn --collection bookings --file BookInn-Migration/bookinn.bookings.json --jsonArray --mode=upsert
 
