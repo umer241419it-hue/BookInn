@@ -49,6 +49,7 @@ const createChatController = ({
       return res.status(200).json({
         reply: result.reply,
         bookingDraft: result.bookingDraft || null,
+        cancellationDraft: result.cancellationDraft || null,
         usage: {
           userRemaining: quota.userRemaining,
           userLimit: quota.userLimit,

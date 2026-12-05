@@ -128,7 +128,10 @@ Three workflows live under [`.github/workflows/`](.github/workflows/):
 
 ## 6. Known Limitations
 - **No Razorpay webhook yet:** Payment verification currently relies on the browser calling `POST /api/payments/verify` after Razorpay Checkout completes, so a captured payment can be missed if the browser closes or loses connectivity before calling `verifyPayment`.
-- **Chat daily limits & hold rules:** Unpaid pending bookings expire after 15 minutes (max 2 unpaid holds per user). Chat usage is capped in MongoDB via `CHAT_USER_DAILY_LIMIT` (default `10`) and `CHAT_GLOBAL_DAILY_LIMIT` (default `50`) per day (`Asia/Kolkata`).
+- **Chat booking & cancellation rules:**
+  - Unpaid pending bookings expire after 15 minutes (max 2 unpaid holds per user). Paid bookings cannot be cancelled by customers on or after the check-in date (`Asia/Kolkata`).
+  - Chat uses `prepare_booking_draft` and `prepare_cancellation_draft` (read-only); booking/cancellation only runs after the user clicks **Confirm** / **Confirm Cancellation** in the UI (`Confirm Cancellation` maps server-assigned short references `1, 2, 3...` to the user's own bookings and calls `DELETE /api/bookings/:id`). Custom refunds, refund retries, and admin actions are not supported in chat.
+  - Chat usage is capped in MongoDB via `CHAT_USER_DAILY_LIMIT` (default `10`) and `CHAT_GLOBAL_DAILY_LIMIT` (default `50`) per day (`Asia/Kolkata`).
 
 ---
 

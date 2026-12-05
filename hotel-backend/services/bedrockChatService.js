@@ -9,6 +9,8 @@ const Booking = require("../models/Booking");
 const {
   getBookedRoomIds,
   getISTDateString,
+  getCheckInISTDate,
+  isOnOrAfterISTCheckIn,
   isPastISTDate,
   isBookingHoldExpired,
   getPendingHoldCutoff,
@@ -19,6 +21,7 @@ const MAX_MESSAGE_LENGTH = 500;
 const MAX_HISTORY_MESSAGES = 8;
 const MAX_OUTPUT_TOKENS = 512;
 const MAX_TOOL_ROUNDS = 3;
+const MAX_CHAT_BOOKINGS = 10;
 
 const HELP_PATH = path.join(__dirname, "help.md");
 let cachedHelpText = null;
@@ -118,7 +121,7 @@ const TOOL_CONFIG = {
       toolSpec: {
         name: "get_my_bookings",
         description:
-          "Fetch the currently logged-in user's own bookings and statuses. Never accepts a user ID.",
+          "Fetch the currently logged-in user's own bookings with short reference numbers (1, 2, 3...) and statuses. Never accepts a user ID.",
         inputSchema: {
           json: {
             type: "object",
@@ -162,6 +165,33 @@ const TOOL_CONFIG = {
         },
       },
     },
+    {
+      toolSpec: {
+        name: "prepare_cancellation_draft",
+        description:
+          "Read-only tool to find an eligible booking belonging to the logged-in user and prepare a cancellation draft card (or return numbered choices 1, 2, 3 if multiple bookings match). Never cancels or refunds.",
+        inputSchema: {
+          json: {
+            type: "object",
+            properties: {
+              bookingRef: {
+                type: "integer",
+                description:
+                  "Short reference number (1, 2, 3...) from get_my_bookings or prior clarification. Never pass a database ID.",
+              },
+              roomType: {
+                type: "string",
+                description: "Optional room category name to narrow down which booking the user wants to cancel.",
+              },
+              checkIn: {
+                type: "string",
+                description: "Optional check-in date (YYYY-MM-DD) to narrow down which booking the user wants to cancel.",
+              },
+            },
+          },
+        },
+      },
+    },
   ],
 };
 
@@ -172,13 +202,49 @@ STRICT RULES:
 1. Answer questions about BookInn ONLY using the Help Guide below and results returned by your tools. If an answer is not in the Help Guide or a tool result, say plainly that you do not know.
 2. When check-in or check-out dates are missing or unclear (e.g. "this weekend" without exact dates, or missing year/month), ask the user to confirm exact YYYY-MM-DD dates instead of guessing.
 3. Never invent room prices, room counts, availability, or booking statuses — always call a tool first.
-4. You can NEVER create a booking, take payment, cancel a booking, issue a refund, change profile/passwords, or run any admin action.
+4. You can NEVER create a booking, take payment, cancel a booking, issue a refund, retry a failed refund, issue a custom/partial refund, change profile/passwords, or run any admin action.
    - To book: gather roomType, checkIn, checkOut, guestName, and guestPhone, then call prepare_booking_draft. Tell the user to review the draft card and click Confirm to create the booking and pay via Razorpay.
-   - To cancel or request a refund: explain clearly that cancellations and refunds cannot be done in chat and direct the user to My Bookings (/bookings) -> Booked tab -> Cancel Reservation -> Confirm Cancellation.
+   - To cancel: use get_my_bookings or prepare_cancellation_draft. Only pick from short reference numbers (1, 2, 3...) returned by the tools — never invent or pass database IDs. If more than one eligible booking matches, ask the user which numbered booking they want to cancel instead of guessing. Once a single eligible booking is selected, prepare_cancellation_draft produces a Cancellation Draft card where the user must click Confirm Cancellation or Keep Booking. Never claim a booking is cancelled or a refund succeeded in chat.
 5. Keep replies concise, helpful, and in plain language.
 
 === BOOKINN HELP GUIDE ===
 ${getHelpText()}`;
+
+const getBookingSortRank = (booking, now = new Date()) => {
+  if (booking.status !== "cancelled" && !isBookingHoldExpired(booking, now)) {
+    return 0; // Active bookings first (confirmed or live unpaid pending holds)
+  }
+  if (booking.status !== "cancelled") {
+    return 1; // Expired unpaid pending holds before cancelled bookings
+  }
+  return 2; // Cancelled bookings last
+};
+
+const fetchOrderedUserBookings = async (userId, now = new Date()) => {
+  // Fetch without a premature DB .limit(10) so older active bookings are never hidden
+  // behind newer cancelled ones; both get_my_bookings and prepare_cancellation_draft
+  // share this exact ordering and 1..N numbering.
+  const sortedQuery = Booking.find({ userId }).sort({ createdAt: -1, _id: -1 });
+  const populatedQuery =
+    typeof sortedQuery.populate === "function"
+      ? sortedQuery.populate("roomId", "type price capacity")
+      : sortedQuery.limit(1000).populate("roomId", "type price capacity");
+
+  const allBookings = (await populatedQuery) || [];
+  const ordered = [...allBookings].sort((a, b) => {
+    const rankDiff = getBookingSortRank(a, now) - getBookingSortRank(b, now);
+    if (rankDiff !== 0) return rankDiff;
+
+    const timeA = a.createdAt ? new Date(a.createdAt).getTime() : NaN;
+    const timeB = b.createdAt ? new Date(b.createdAt).getTime() : NaN;
+    if (Number.isFinite(timeA) && Number.isFinite(timeB) && timeB !== timeA) {
+      return timeB - timeA;
+    }
+    return 0;
+  });
+
+  return ordered.slice(0, MAX_CHAT_BOOKINGS);
+};
 
 const executeTool = async ({ toolName, input, userId, now }) => {
   const safeInput = input && typeof input === "object" ? input : {};
@@ -269,22 +335,23 @@ const executeTool = async ({ toolName, input, userId, now }) => {
 
   if (toolName === "get_my_bookings") {
     // Always scope strictly by the authenticated user's JWT userId
-    const bookings = await Booking.find({ userId })
-      .sort({ createdAt: -1 })
-      .limit(10)
-      .populate("roomId", "type price capacity");
+    const bookings = await fetchOrderedUserBookings(userId, now);
 
-    const sanitized = bookings.map((b) => {
-      const checkInStr = b.checkIn ? new Date(b.checkIn).toISOString().slice(0, 10) : null;
-      const checkOutStr = b.checkOut ? new Date(b.checkOut).toISOString().slice(0, 10) : null;
+    const sanitized = bookings.map((b, index) => {
+      const checkInStr = getCheckInISTDate(b.checkIn);
+      const checkOutStr = getCheckInISTDate(b.checkOut);
       const nights =
         b.checkIn && b.checkOut
           ? Math.max(1, Math.ceil((new Date(b.checkOut) - new Date(b.checkIn)) / (1000 * 60 * 60 * 24)))
           : null;
       const estimatedPrice =
         b.amountPaid || (nights && b.roomId?.price ? nights * b.roomId.price : null);
+      const canCustomerCancel =
+        b.status !== "cancelled" &&
+        !(b.paymentStatus === "paid" && isOnOrAfterISTCheckIn(b.checkIn, now));
 
       return {
+        bookingRef: index + 1,
         roomType: b.roomId?.type || "Unknown",
         checkIn: checkInStr,
         checkOut: checkOutStr,
@@ -294,6 +361,7 @@ const executeTool = async ({ toolName, input, userId, now }) => {
         paymentStatus: b.paymentStatus,
         refundStatus: b.refundStatus || "none",
         holdExpired: isBookingHoldExpired(b, now),
+        canCancel: canCustomerCancel,
         amountINR: estimatedPrice,
       };
     });
@@ -384,6 +452,130 @@ const executeTool = async ({ toolName, input, userId, now }) => {
     };
   }
 
+  if (toolName === "prepare_cancellation_draft") {
+    // Never trust any raw database ID written by the model
+    if (safeInput.bookingId !== undefined) {
+      return {
+        error: "Do not pass a database booking ID. Use a short bookingRef (1, 2, 3...) or roomType/checkIn instead.",
+      };
+    }
+
+    // Read-only query strictly scoped to the logged-in user's JWT userId
+    const userBookings = await fetchOrderedUserBookings(userId, now);
+
+    const summarizeBooking = (b, ref) => {
+      const checkInStr = getCheckInISTDate(b.checkIn);
+      const checkOutStr = getCheckInISTDate(b.checkOut);
+      const nights =
+        b.checkIn && b.checkOut
+          ? Math.max(1, Math.ceil((new Date(b.checkOut) - new Date(b.checkIn)) / (1000 * 60 * 60 * 24)))
+          : 1;
+      const isPaid = b.paymentStatus === "paid";
+      const amountPaidINR = isPaid
+        ? Number(b.amountPaid) > 0
+          ? Number(b.amountPaid)
+          : nights * (b.roomId?.price || 0)
+        : 0;
+      const expectedRefundINR = isPaid ? amountPaidINR : 0;
+
+      return {
+        ref,
+        booking: b,
+        summary: {
+          bookingRef: ref,
+          roomType: b.roomId?.type || "Unknown",
+          checkIn: checkInStr,
+          checkOut: checkOutStr,
+          nights,
+          guestName: b.guestName,
+          status: b.status,
+          paymentStatus: b.paymentStatus,
+          amountPaidINR,
+          expectedRefundINR,
+        },
+      };
+    };
+
+    const validateSelected = (entry) => {
+      const { booking, summary } = entry;
+      if (booking.status === "cancelled") {
+        return { error: `Booking #${summary.bookingRef} (${summary.roomType}) is already cancelled.` };
+      }
+      if (booking.paymentStatus === "paid" && isOnOrAfterISTCheckIn(booking.checkIn, now)) {
+        return {
+          error: `Paid booking #${summary.bookingRef} (${summary.roomType}, check-in ${summary.checkIn}) cannot be cancelled on or after the check-in date (Asia/Kolkata).`,
+        };
+      }
+      return {
+        draftReady: true,
+        draft: {
+          bookingId: booking._id.toString(),
+          ...summary,
+        },
+        note: "This is a cancellation draft only. Nothing has been cancelled or refunded. The user must click Confirm Cancellation in the UI.",
+      };
+    };
+
+    // Case 1: Model selected a short reference number (1, 2, 3...)
+    if (safeInput.bookingRef !== undefined && safeInput.bookingRef !== null) {
+      const refNum = Number(safeInput.bookingRef);
+      if (!Number.isInteger(refNum) || refNum < 1 || refNum > userBookings.length) {
+        return {
+          error:
+            userBookings.length === 0
+              ? "You have no bookings."
+              : `Invalid bookingRef ${safeInput.bookingRef}. Choose a number between 1 and ${userBookings.length}.`,
+        };
+      }
+      return validateSelected(summarizeBooking(userBookings[refNum - 1], refNum));
+    }
+
+    // Case 2: Model passed optional filters (or none) — find matching active bookings
+    const filterRoomType =
+      typeof safeInput.roomType === "string" ? safeInput.roomType.trim().toLowerCase() : "";
+    const filterCheckIn =
+      typeof safeInput.checkIn === "string" ? safeInput.checkIn.trim() : "";
+
+    if (filterCheckIn && !isValidYYYYMMDD(filterCheckIn)) {
+      return { error: "checkIn filter must be a valid YYYY-MM-DD date." };
+    }
+
+    const activeEntries = userBookings
+      .map((b, idx) => summarizeBooking(b, idx + 1))
+      .filter((e) => e.booking.status !== "cancelled")
+      .filter((e) =>
+        filterRoomType ? e.summary.roomType.toLowerCase() === filterRoomType : true
+      )
+      .filter((e) => (filterCheckIn ? e.summary.checkIn === filterCheckIn : true));
+
+    const eligible = activeEntries.filter(
+      (e) => !(e.booking.paymentStatus === "paid" && isOnOrAfterISTCheckIn(e.booking.checkIn, now))
+    );
+    const blockedByCutoff = activeEntries.filter(
+      (e) => e.booking.paymentStatus === "paid" && isOnOrAfterISTCheckIn(e.booking.checkIn, now)
+    );
+
+    if (eligible.length === 0) {
+      if (blockedByCutoff.length > 0) {
+        return {
+          error: "Paid bookings cannot be cancelled on or after the check-in date (Asia/Kolkata).",
+        };
+      }
+      return { error: "You have no active bookings eligible for cancellation." };
+    }
+
+    if (eligible.length > 1) {
+      return {
+        needsClarification: true,
+        message:
+          "More than one active booking matches. Ask the user which booking number (1, 2, 3...) they want to cancel.",
+        matchingBookings: eligible.map((e) => e.summary),
+      };
+    }
+
+    return validateSelected(eligible[0]);
+  }
+
   return { error: `Unknown tool '${toolName}'.` };
 };
 
@@ -432,6 +624,7 @@ const createBedrockChatService = ({ sendConverse = defaultSendConverse } = {}) =
     const todayIST = getISTDateString(now);
     const systemPrompt = buildSystemPrompt(todayIST);
     let bookingDraft = null;
+    let cancellationDraft = null;
 
     for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
       const response = await sendConverse({
@@ -455,7 +648,7 @@ const createBedrockChatService = ({ sendConverse = defaultSendConverse } = {}) =
         const reply =
           extractTextFromContent(contentBlocks) ||
           "I could not generate a response right now. Please try rephrasing your question.";
-        return { reply, bookingDraft };
+        return { reply, bookingDraft, cancellationDraft };
       }
 
       if (round === MAX_TOOL_ROUNDS) {
@@ -463,6 +656,7 @@ const createBedrockChatService = ({ sendConverse = defaultSendConverse } = {}) =
           reply:
             "I reached the tool lookup limit for this message. Please ask a simpler or more specific question.",
           bookingDraft,
+          cancellationDraft,
         };
       }
 
@@ -476,14 +670,21 @@ const createBedrockChatService = ({ sendConverse = defaultSendConverse } = {}) =
         const { toolUseId, name, input } = block.toolUse;
         const result = await executeTool({ toolName: name, input, userId, now });
 
+        let resultForModel = result;
         if (name === "prepare_booking_draft" && result?.draftReady && result?.draft) {
           bookingDraft = result.draft;
+        }
+        if (name === "prepare_cancellation_draft" && result?.draftReady && result?.draft) {
+          cancellationDraft = result.draft;
+          // Keep raw database bookingId out of the LLM context
+          const { bookingId: _omitId, ...draftWithoutId } = result.draft;
+          resultForModel = { ...result, draft: draftWithoutId };
         }
 
         toolResultBlocks.push({
           toolResult: {
             toolUseId,
-            content: [{ json: result }],
+            content: [{ json: resultForModel }],
             status: result?.error ? "error" : "success",
           },
         });
@@ -498,6 +699,7 @@ const createBedrockChatService = ({ sendConverse = defaultSendConverse } = {}) =
     return {
       reply: "I could not finish processing that request. Please try again.",
       bookingDraft,
+      cancellationDraft,
     };
   };
 
